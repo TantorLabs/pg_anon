@@ -40,36 +40,54 @@ This dictionary can be created manually or generated automatically using [create
 {    
     "dictionary": [
         {
-            "schema": "<schema_name: string>",
-            "table": "<table_name: string>",
-            "fields": {
+            "schema": "<schema_name: string>",  # The schema
+            "table": "<table_name: string>",    # The table
+            "fields": {                          # Fields and their masking rules
                 "<field_name: string>": "<masking_rule_for_field: string>",
             },
-            "sql_condition": # Optional. Condition in raw SQL format for filtering the data to dump. (This section ignored for create-dict (scan) mode
+            "sql_condition": # Optional. SQL condition to select the rows to dump; you can leave out WHERE. The scan does not use it
                 """
-                <raw_SQL_WHERE_condition: string>
+                <SQL condition: string>
                 """
         }
     ],
-    # Optional section. It is used to leave the data of tables out of the dump. The structure stays.
+    # It is used to leave the data of tables out of the dump. The structure stays.
     "dictionary_exclude": [
         {
             "schema": "<schema_name: string>",             # Only this schema
             "schema_mask": "<schema_regex_mask: string>",  # Or schemas matching a regular expression
             "table": "<table_name: string>",               # Only this table
-            "table_mask": "<table_regex_mask: string>",    # Or tables matching a regular expression
+            "table_mask": "<table_regex_mask: string>",    # Or tables matching a regular expression; "*" means all tables
         }
     ]
 }
 ```
 > ⚠️ **Note**
-> - `sql_condition` in `dictionary` section is optional. It can be used for taking a part of data. Example: getting table data only by last week.
-> - `dictionary_exclude` is optional section. It can be used for particular dump and debugging of the masking process. If a table has a rule and `dictionary_exclude`, the order in [Which rule is used](#partitioned-tables) decides: an exact name wins over a mask; for the same name or mask, the rule wins.
+> - A rule of `dictionary` names one table by its exact `schema` and `table`, and must have `fields`.
+> - To dump a field as is, remove it from `fields`, or write its name as the rule: `"email": "email"`.
+> - `sql_condition` selects rows for the dump. `data_sql_condition` of the [meta-dictionary](meta-dict-schema.md#5-section-data_sql_condition) selects rows for the scan. They do not know about each other.
+> - `dictionary_exclude` is optional. It can be used for particular dump and debugging of the masking process. If a table has both a rule in `dictionary` and a match in `dictionary_exclude`, the rule wins and the table is dumped with masking. An exact name wins over a mask.
 > - The scan does not use `dictionary_exclude`. See [Prepared dictionaries in the scan](../operations/scan.md#prepared-dictionaries-in-the-scan).
 > - In `dictionary_exclude`, you must use either `schema` or `schema_mask` → not both.
 > - In `dictionary_exclude`, you must use either `table` or `table_mask` → not both.
-> - `dictionary_exclude` leaves out **data only**, also with `table_mask: "*"`: the tables stay in the dump, but empty. To leave out a whole schema, use [`--exclude-schema-name`](../operations/dump.md#exclude-schemas).
+> - `dictionary_exclude` leaves out **data only**, also with `table_mask: "*"`: the tables stay in the dump, but empty. To leave out a whole schema, use [`--exclude-schema-name`](../operations/dump.md#exclude-schemas). To leave out a table with its structure, use the [tables dictionary](tables-dictionary.md) as a blacklist.
+> - A mask (`schema_mask`, `table_mask`) is a regular expression. It matches any part of the name: `"tenant_"` matches `tenant_a` and `old_tenant_b`. For the whole name, use `^` and `$`: `"^tenant_a$"`. One value `"*"` means all names.
+> - With several files, rules for the same table are merged field by field: a field takes the function of the later file that has it, and `sql_condition` too.
 > - A foreign key to a table without data, or to a table dumped with `sql_condition`, may be restored as `NOT VALID`: see [Foreign keys](../operations/restore.md#foreign-keys).
+
+**📘 Example: two files**
+
+```python
+# a.py
+{"dictionary": [{"schema": "public", "table": "users", "fields": {"email": "'A'", "phone": "'P'"}}]}
+```
+
+```python
+# b.py
+{"dictionary": [{"schema": "public", "table": "users", "fields": {"email": "'B'", "ssn": "'S'"}}]}
+```
+
+Result: `email` = `'B'`, `phone` = `'P'`, `ssn` = `'S'`.
 
 ---
 
@@ -93,8 +111,8 @@ partitions have rows. So the rules of a partitioned table work for all its parti
 - **Which rule is used.** pg_anon looks for rules in this order:
   1. the exact name of the table;
   2. for a partition: the exact names of the partitioned tables above it, the closest first;
-  3. a mask (`schema_mask`, `table_mask`) for the table;
-  4. for a partition: masks for the tables above it.
+  3. a mask of `dictionary_exclude` for the table;
+  4. for a partition: masks of `dictionary_exclude` for the tables above it.
 
   The first item that has a rule or `dictionary_exclude` decides. If one item has both, the rule wins and the table
   is dumped with masking. So an exact name wins over a mask, also over a mask for the partition itself.

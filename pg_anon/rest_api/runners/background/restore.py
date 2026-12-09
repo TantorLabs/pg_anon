@@ -1,6 +1,7 @@
 from pg_anon.common.enums import AnonMode
+from pg_anon.dicts.kinds import DictKind
 from pg_anon.rest_api.enums import RestoreMode
-from pg_anon.rest_api.pydantic_models import RestoreRequest
+from pg_anon.rest_api.pydantic_models import DictionaryContent, RestoreRequest
 from pg_anon.rest_api.runners.background import BaseRunner
 from pg_anon.rest_api.utils import write_dictionary_contents
 
@@ -21,6 +22,12 @@ class RestoreRunner(BaseRunner):
             self.mode = AnonMode.SYNC_STRUCT_RESTORE.value
         elif self.request.type == RestoreMode.DATA:
             self.mode = AnonMode.SYNC_DATA_RESTORE.value
+
+    def _request_dicts(self) -> list[tuple[DictKind, list[DictionaryContent] | None]]:
+        return [
+            (DictKind.TABLES, self.request.partial_tables_dict_contents),
+            (DictKind.TABLES, self.request.partial_tables_exclude_dict_contents),
+        ]
 
     def _prepare_dictionaries_cli_params(self) -> None:
         if self.request.partial_tables_dict_contents:

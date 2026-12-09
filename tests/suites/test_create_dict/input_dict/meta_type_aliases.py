@@ -7,7 +7,6 @@
     "data_const": {"constants": []},
     "funcs": {
         "default":     "anon_funcs.digest(\"%s\"::text, 'default', 'md5')",
-        "int":         "anon_funcs.digest(\"%s\"::text, 'int_alias', 'md5')",
         "int4":        "anon_funcs.digest(\"%s\"::text, 'int4_alias', 'md5')",
         "int8":        "anon_funcs.digest(\"%s\"::text, 'int8_alias', 'md5')",
         "bool":        "anon_funcs.digest(\"%s\"::text, 'bool_alias', 'md5')",

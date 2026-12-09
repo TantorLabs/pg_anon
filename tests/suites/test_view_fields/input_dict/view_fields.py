@@ -15,8 +15,8 @@
             "fields": {"name": "'anon'"}
         },
         {
-            "schema_mask": "^audit$",
-            "table_mask":  "^login_attempt$",
+            "schema": "audit",
+            "table":  "login_attempt",
             "fields": {
                 "username":  "anon_funcs.digest(username, 'salt', 'md5')",
                 "client_ip": "'0.0.0.0'::inet"

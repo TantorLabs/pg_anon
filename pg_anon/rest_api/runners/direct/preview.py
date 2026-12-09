@@ -1,12 +1,15 @@
 from pg_anon.common.db_utils import create_connection, get_partition_ancestors_map, get_schemas, get_tables_with_fields
 from pg_anon.common.dto import ConnectionParams
-from pg_anon.common.utils import check_no_raw_sql, read_dict_data, resolve_table_rule
+from pg_anon.common.utils import resolve_table_rule
+from pg_anon.dicts.kinds import DictKind
+from pg_anon.dicts.sens import SensDict
 from pg_anon.rest_api.pydantic_models import (
     PreviewFieldContent,
     PreviewSchemasRequest,
     PreviewSchemaTablesRequest,
     PreviewTableContent,
 )
+from pg_anon.rest_api.utils import read_dict_contents
 
 
 class PreviewRunner:
@@ -30,21 +33,9 @@ class PreviewRunner:
         return schemas
 
     @staticmethod
-    def _prepare_sens_dicts(sens_dict_contents: list) -> dict[str, list[dict[str, str]]]:
-        sens_dict_data: dict[str, list[dict[str, str]]] = {
-            "dictionary": [],
-            "dictionary_exclude": [],
-            "validate_tables": [],
-        }
-
-        for dict_contents in sens_dict_contents:
-            if data := read_dict_data(dict_contents.content, dict_contents.name):
-                check_no_raw_sql(data, dict_contents.name)
-                sens_dict_data["dictionary"].extend(data.get("dictionary", []))
-                sens_dict_data["dictionary_exclude"].extend(data.get("dictionary_exclude", []))
-                sens_dict_data["validate_tables"].extend(data.get("validate_tables", []))
-
-        return sens_dict_data
+    def _prepare_sens_dicts(sens_dict_contents: list) -> SensDict:
+        """Read the sensitive dictionaries of the request as the dump reads them."""
+        return SensDict.from_parsed(read_dict_contents(DictKind.SENS, sens_dict_contents))
 
     @classmethod
     async def get_schema_tables(cls, schema: str, request: PreviewSchemaTablesRequest) -> list[PreviewTableContent]:
@@ -82,8 +73,8 @@ class PreviewRunner:
         for table_name, fields in table_fields.items():
             include_rule, is_excluded = resolve_table_rule(
                 (schema, table_name),
-                sens_dict_data["dictionary"],
-                sens_dict_data["dictionary_exclude"],
+                sens_dict_data.rules,
+                sens_dict_data.excludes,
                 partition_ancestors,
             )
             is_sensitive = include_rule is not None

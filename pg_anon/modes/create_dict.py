@@ -2,7 +2,6 @@ import asyncio
 import copy
 import dataclasses
 import json
-import re
 import shutil
 import sys
 import time
@@ -37,13 +36,12 @@ from pg_anon.common.utils import (
     find_table_rule,
     format_names_list,
     get_base_field_type,
-    get_dict_rule_for_table,
     resolve_table_rule,
-    safe_compile,
-    save_dicts_info_file,
     setof_to_list,
 )
 from pg_anon.context import Context
+from pg_anon.dicts.meta import next_rule
+from pg_anon.dicts.rules import rule_matches
 
 Table = tuple[str, str]
 
@@ -91,10 +89,6 @@ def own_masking_line(root: Table, partitions: Mapping[Table, Iterable[str]]) -> 
     return f"{_table_name(root)}: {subject} own masking for {noun} {', '.join(fields)} ({format_names_list(names)})"
 
 
-def _is_exact_rule(rule: dict) -> bool:
-    return "schema" in rule and "table" in rule
-
-
 def _has_condition(rule: dict) -> bool:
     return bool(rule.get("sql_condition"))
 
@@ -134,11 +128,10 @@ def _make_data_func_rules(items: list[dict]) -> DataFuncRules:
     per_field = [item for item in items if "scan_func_per_field" in item]
     by_value = [item for item in items if "scan_func_per_field" not in item]
     rules: list[SearchRule] = []
-    other_func_above = -1
-    for position, item in enumerate([*per_field, *by_value]):
-        if rules and rules[-1].anon_func != item["anon_func"]:
-            other_func_above = position - 1
-        rules.append(SearchRule(item, item["anon_func"], position, other_func_above))
+    last = None
+    for item in [*per_field, *by_value]:
+        last = next_rule(last, item, item["anon_func"])
+        rules.append(last)
     return DataFuncRules(rules[: len(per_field)], rules[len(per_field) :])
 
 
@@ -201,33 +194,9 @@ class CreateDictMode:
         self._data_func_rules: dict[str, DataFuncRules] = {}
 
     def _check_field_match_by_rule(self, field: dict, rule: dict) -> bool:
-        schema_matched = False
-        table_matched = False
-        field_matched = False
-
-        if "schema" in rule and field["nspname"] == rule["schema"]:
-            schema_matched = True
-        elif "schema_mask" in rule:
-            if rule["schema_mask"] == "*" or re.search(safe_compile(rule["schema_mask"]), field["nspname"]) is not None:
-                schema_matched = True
-        else:
-            # Required schema or schema_mask
+        if not rule_matches(rule, field["nspname"], field["relname"]):
             return False
-
-        if "table" not in rule:
-            if (
-                "table_mask" not in rule
-                or rule["table_mask"] == "*"
-                or re.search(safe_compile(rule["table_mask"]), field["relname"]) is not None
-            ):
-                table_matched = True
-        elif field["relname"] == rule["table"]:
-            table_matched = True
-
-        if "fields" not in rule or field["column_name"] in rule["fields"]:
-            field_matched = True
-
-        return bool(schema_matched and table_matched and field_matched)
+        return "fields" not in rule or field["column_name"] in rule["fields"]
 
     def _find_matched_table(self, field: dict, rule: dict) -> Table | None:
         """Return the table by which the rule matches the field: its own table or a partitioned table above it."""
@@ -372,13 +341,14 @@ class CreateDictMode:
             - meta-dict-file
             - prepared-no-sens-dict-file
         """
-        prepared_rules = self.context.prepared_dictionary_obj.get("dictionary") or []
         table_rules: dict[Table, dict | None] = {}
 
         for obj_id, field_info in fields_info.copy().items():
             table = (field_info.nspname, field_info.relname)
             if table not in table_rules:
-                rule, _ = resolve_table_rule(table, prepared_rules, partition_ancestors=self._partition_ancestors)
+                rule, _ = resolve_table_rule(
+                    table, self.context.sens_dict.rules, partition_ancestors=self._partition_ancestors
+                )
                 table_rules[table] = rule
             prepared_rule = table_rules[table]
 
@@ -991,8 +961,9 @@ class CreateDictMode:
 
     def _same_masking_without_field(self, table: Table, rules: list[dict], rule: dict, field: str) -> bool:
         """Check that the rules above give the same function for the field if this rule drops it."""
-        excludes = self.context.prepared_dictionary_obj.get("dictionary_exclude")
-        before, before_excluded = resolve_table_rule(table, rules, excludes, self._partition_ancestors)
+        before, before_excluded = resolve_table_rule(
+            table, rules, self.context.sens_dict.excludes, self._partition_ancestors
+        )
         other_fields = {name: function for name, function in rule["fields"].items() if name != field}
         candidate = []
         for item in rules:
@@ -1000,7 +971,9 @@ class CreateDictMode:
                 candidate.append(item)
             elif other_fields:
                 candidate.append({**rule, "fields": other_fields})
-        after, after_excluded = resolve_table_rule(table, candidate, excludes, self._partition_ancestors)
+        after, after_excluded = resolve_table_rule(
+            table, candidate, self.context.sens_dict.excludes, self._partition_ancestors
+        )
         if before is None or not after or before_excluded != after_excluded:
             return False
         return after["fields"].get(field) == before["fields"][field]
@@ -1043,14 +1016,8 @@ class CreateDictMode:
 
     def _get_kept_prepared_rules(self, db_columns: dict[Table, set[str]]) -> list[dict]:
         """Keep the prepared rules for tables of the database, with only the fields these tables have."""
-        rules = self.context.prepared_dictionary_obj.get("dictionary") or []
         kept = []
-        for rule in rules:
-            if not _is_exact_rule(rule):
-                # a rule with masks stays if it matches at least one table of the database
-                if any(get_dict_rule_for_table([rule], schema, table) for schema, table in db_columns):
-                    kept.append(rule)
-                continue
+        for rule in self.context.sens_dict.rules:
             columns = db_columns.get((rule["schema"], rule["table"]))
             if columns is None:
                 continue
@@ -1070,8 +1037,7 @@ class CreateDictMode:
         rules: list[dict] = copy.deepcopy(kept_rules)
         exact: dict[Table, dict] = {}
         for rule in rules:
-            if _is_exact_rule(rule):
-                exact.setdefault((rule["schema"], rule["table"]), rule)
+            exact.setdefault((rule["schema"], rule["table"]), rule)
 
         for target, function in chosen:
             table = (target.nspname, target.relname)
@@ -1085,13 +1051,10 @@ class CreateDictMode:
 
         self._clean_partition_rules(rules)
         self._log_own_partition_rules(rules)
-        # rules with masks keep their order and go after the rules for exact names
-        exact_rules = [rule for rule in rules if _is_exact_rule(rule)]
-        mask_rules = [rule for rule in rules if not _is_exact_rule(rule)]
-        exact_rules.sort(key=lambda rule: (rule["schema"], rule["table"]))
+        rules.sort(key=lambda rule: (rule["schema"], rule["table"]))
 
-        output = {"dictionary": exact_rules + mask_rules}
-        if excludes := self.context.prepared_dictionary_obj.get("dictionary_exclude"):
+        output = {"dictionary": rules}
+        if excludes := self.context.sens_dict.excludes:
             output["dictionary_exclude"] = excludes
         return output
 
@@ -1099,10 +1062,8 @@ class CreateDictMode:
         """Build the no sens dict from the fields that are not in the sens dict; partitions go to their top table."""
         sens_fields: set[tuple[str, str, str]] = set()
         for rule in sens_dict["dictionary"]:
-            if _is_exact_rule(rule):
-                table = (rule["schema"], rule["table"])
-                root = self._root_table(table)
-                sens_fields.update((*root, field) for field in rule.get("fields", {}))
+            root = self._root_table((rule["schema"], rule["table"]))
+            sens_fields.update((*root, field) for field in rule.get("fields", {}))
 
         targets: dict[str, FieldInfo] = {}
         for field_info in no_sens_fields:
@@ -1152,7 +1113,7 @@ class CreateDictMode:
 
         sens_fields = scanned_sens_fields + list(self.context.create_dict_sens_matches.values())
         chosen = self._choose_functions(sens_fields)
-        kept_rules = self.context.prepared_dictionary_obj.get("dictionary") or []
+        kept_rules = self.context.sens_dict.rules
         if kept_rules and not self.context.options.keep_unmatched_prepared_rules:
             kept_rules = self._get_kept_prepared_rules(await self._get_db_columns())
         sens_dict = self._make_sens_dict(chosen, kept_rules)
@@ -1167,22 +1128,6 @@ class CreateDictMode:
             self._write_json(
                 self._make_no_sens_dict(no_sens_fields, sens_dict), self.context.options.output_no_sens_dict_file
             )
-
-    def _save_input_dicts_to_run_dir(self) -> None:
-        if not self.context.options.save_dicts:
-            return
-
-        input_dicts_dir = Path(self.context.options.run_dir) / "input"
-        input_dicts_dir.mkdir(parents=True, exist_ok=True)
-
-        input_dict_files: list[str] = list(self.context.options.meta_dict_files or [])
-        if self.context.options.prepared_sens_dict_files:
-            input_dict_files.extend(self.context.options.prepared_sens_dict_files)
-        if self.context.options.prepared_no_sens_dict_files:
-            input_dict_files.extend(self.context.options.prepared_no_sens_dict_files)
-
-        for dict_file in input_dict_files:
-            shutil.copy2(dict_file, input_dicts_dir / Path(dict_file).name)
 
     def _save_output_dicts_to_run_dir(self) -> None:
         if not self.context.options.save_dicts:
@@ -1220,22 +1165,15 @@ class CreateDictMode:
         """Run the create_dict mode to scan and build the sensitive data dictionary."""
         self.context.logger.info("-------------> Started create_dict mode")
 
-        try:
-            self._save_input_dicts_to_run_dir()
-            await self._check_available_connections()
+        self.context.read_dicts()
+        await self._check_available_connections()
 
-            self.context.read_meta_dict()
-            if self.context.options.prepared_sens_dict_files:
-                self.context.read_prepared_dict()
-            if self.context.prepared_dictionary_obj.get("dictionary_exclude"):
-                self.context.logger.info(
-                    "dictionary_exclude of the prepared sens dict does not limit the scan and goes to the output "
-                    "sens dict as is. To skip tables in the scan, use skip_rules of the meta dict"
-                )
-            await self._create_dict()
+        if self.context.sens_dict.excludes:
+            self.context.logger.info(
+                "dictionary_exclude of the prepared sens dict does not limit the scan and goes to the output "
+                "sens dict as is. To skip tables in the scan, use skip_rules of the meta dict"
+            )
+        await self._create_dict()
 
-            self._save_output_dicts_to_run_dir()
-            self.context.logger.info("<------------- Finished create_dict mode")
-        finally:
-            if self.context.options.save_dicts:
-                save_dicts_info_file(self.context.options)
+        self._save_output_dicts_to_run_dir()
+        self.context.logger.info("<------------- Finished create_dict mode")

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from .conftest import input_dict_text
-from .helpers import build_dump_request, uuid_short
+from .helpers import build_dump_request, dict_entry, uuid_short
 from pg_anon.cli import build_run_options
 from pg_anon.rest_api.pydantic_models import DumpRequest
 from pg_anon.rest_api.runners.background import DumpRunner
@@ -12,6 +13,7 @@ from pg_anon.rest_api.runners.background import DumpRunner
 async def _wait_success(recorder, *, max_wait: float = 240) -> dict:
     terminal = await recorder.wait_for_terminal(max_wait=max_wait)
     assert terminal["status"] == "success", terminal
+    assert terminal["error_details"] is None
     return terminal
 
 
@@ -148,3 +150,30 @@ def test_dump_schema_options_pass_through(db_params):
     assert run_options["exclude_schema_masks"] == ["no_such_schema", "tmp_{1,2}"], (
         "a comma inside regex brackets must not split the value"
     )
+
+
+def test_dump_writes_each_dictionary_of_request_to_its_own_file(db_params):
+    sens_a = "{'dictionary': [{'schema': 'hr', 'table': 'employee', 'fields': {'email': 'md5(email)'}}]}"
+    sens_b = "{'dictionary': [{'schema': 'hr', 'table': 'department', 'fields': {}}]}"
+    tables = "{'tables': [{'schema': 'hr', 'table': 'employee'}]}"
+    body = build_dump_request(
+        db_params=db_params,
+        db_name="any_db",
+        sens_dict=sens_a,
+        output_path=f"/opts_{uuid_short()}",
+        webhook_url="http://example.invalid/hook",
+    )
+    # "Sens A" and "sens.a" give one file name, and so do the two lists with the name "tables"
+    body["sens_dict_contents"] = [
+        dict_entry("Sens A", sens_a),
+        dict_entry("sens.a", sens_b),
+        dict_entry("tables", sens_a),
+    ]
+    body["partial_tables_dict_contents"] = [dict_entry("tables", tables)]
+
+    runner = DumpRunner(DumpRequest.model_validate(body))
+    options = build_run_options([runner.mode, *runner.cli_params])
+
+    files = [*options.prepared_sens_dict_files, *options.partial_tables_dict_files]
+    assert len(set(files)) == 4
+    assert [Path(file).read_text(encoding="utf-8") for file in files] == [sens_a, sens_b, sens_a, tables]

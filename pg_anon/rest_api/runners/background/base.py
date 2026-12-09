@@ -5,9 +5,10 @@ from pg_anon.common.constants import BASE_DIR, LOGS_DIR_NAME
 from pg_anon.common.dto import PgAnonResult
 from pg_anon.common.errors import ErrorCode, PgAnonError
 from pg_anon.common.utils import make_run_dir
+from pg_anon.dicts.kinds import DictKind
 from pg_anon.rest_api.constants import BASE_TEMP_DIR
-from pg_anon.rest_api.pydantic_models import StatelessRunnerRequest
-from pg_anon.rest_api.utils import run_pg_anon_worker
+from pg_anon.rest_api.pydantic_models import DictionaryContent, StatelessRunnerRequest
+from pg_anon.rest_api.utils import check_dict_contents, run_pg_anon_worker
 
 
 class BaseRunner:
@@ -54,6 +55,14 @@ class BaseRunner:
         ]
         self._prepare_db_credentials_cli_params()
         self._prepare_config()
+
+    def _request_dicts(self) -> list[tuple[DictKind, list[DictionaryContent] | None]]:
+        """Return the kind and the contents of each dictionary option, in the order of the mode."""
+        return []
+
+    def check_dicts(self) -> None:
+        """Check the dictionaries of the request before the operation connects to the database."""
+        check_dict_contents(self._request_dicts())
 
     async def run(self) -> PgAnonResult:
         """Execute the pg_anon operation in a subprocess and return the result."""

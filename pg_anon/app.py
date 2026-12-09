@@ -5,8 +5,9 @@ from pg_anon.common.db_utils import get_pg_version, require_anon_utils_db_schema
 from pg_anon.common.dto import PgAnonResult, RunOptions
 from pg_anon.common.enums import AnonMode
 from pg_anon.common.errors import ErrorCode, PgAnonError
-from pg_anon.common.utils import check_pg_util, save_json_file
+from pg_anon.common.utils import check_pg_util, save_dicts_info_file, save_input_dicts, save_json_file
 from pg_anon.context import Context
+from pg_anon.dicts.problems import DictError
 from pg_anon.modes.create_dict import CreateDictMode
 from pg_anon.modes.dump import DumpMode
 from pg_anon.modes.initialization import InitMode
@@ -113,6 +114,10 @@ class PgAnonApp:
         self._bootstrap()
         self.result.start(self.context.options)
         try:
+            if self.context.options.save_dicts:
+                save_input_dicts(self.context.options)
+            # a wrong dictionary is reported before any connection to the database
+            self.context.read_dicts()
             await self._set_postgres_utils()
             self._check_postgres_utils()
             await self._check_initialization()
@@ -126,12 +131,19 @@ class PgAnonApp:
                 # so that pipelines are not broken.
                 self.context.logger.warning("<============ %s: %s", self.context.options.mode.value, exc.message)
                 self.result.complete()
+            elif isinstance(exc, DictError):
+                # the problem lines say all, a traceback adds nothing; each line is a record of the log
+                exc.log_to(self.context.logger, f"<============ {self.context.options.mode.value} failed")
+                self.result.fail(exc)
             else:
                 self.context.logger.exception("<============ %s failed", self.context.options.mode.value)
                 self.result.fail(exc)
         except Exception as exc:
             self.context.logger.exception("<============ %s failed", self.context.options.mode.value)
             self.result.fail(exc)
+        finally:
+            if self.context.options.save_dicts:
+                save_dicts_info_file(self.context.options)
 
         self.context.logger.info(
             "<============ Finished pg_anon in mode: %s, result_code = %s, elapsed: %s sec",
@@ -142,17 +154,3 @@ class PgAnonApp:
         save_json_file(Path(self.context.options.run_dir) / SAVED_RUN_STATUS_FILE_NAME, self.result.to_dict())
 
         return self.result
-
-    async def validate_target_tables(self) -> PgAnonResult:
-        """Validate that target tables exist and are ready for restore."""
-        result = PgAnonResult()
-        result.start(self.context.options)
-
-        try:
-            await RestoreMode.validate_restore(self.context)
-            result.complete()
-        except Exception:
-            self.context.logger.exception("Validate target tables failed")
-            result.fail()
-
-        return result

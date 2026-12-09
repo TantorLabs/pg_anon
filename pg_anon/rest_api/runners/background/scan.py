@@ -1,8 +1,9 @@
 from typing import TYPE_CHECKING
 
 from pg_anon.common.enums import AnonMode
+from pg_anon.dicts.kinds import DictKind
 from pg_anon.rest_api.enums import ScanMode
-from pg_anon.rest_api.pydantic_models import ScanRequest
+from pg_anon.rest_api.pydantic_models import DictionaryContent, ScanRequest
 from pg_anon.rest_api.runners.background import BaseRunner
 from pg_anon.rest_api.utils import write_dictionary_contents
 
@@ -18,6 +19,13 @@ class ScanRunner(BaseRunner):
         self.output_sens_dict_file_name: str | Path = ""
         self.output_no_sens_dict_file_name: str | Path | None = None
         super().__init__(request)
+
+    def _request_dicts(self) -> list[tuple[DictKind, list[DictionaryContent] | None]]:
+        return [
+            (DictKind.META, self.request.meta_dict_contents),
+            (DictKind.SENS, self.request.sens_dict_contents),
+            (DictKind.NO_SENS, self.request.no_sens_dict_contents),
+        ]
 
     def _prepare_dictionaries_cli_params(self) -> None:
         input_meta_dict_file_names = list(

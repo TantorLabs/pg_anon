@@ -453,6 +453,7 @@ See [How it works](docs/how-it-works.md) and the
 | [📂 Restore](docs/operations/restore.md)          | Load masked data into a target database                                                |
 | [🔬 View Fields](docs/operations/view-fields.md) | Inspect the fields and the rules chosen for them                                       |
 | [📊 View Data](docs/operations/view-data.md)     | Inspect masked rows before dumping them                                                |
+| [📖 Dict Check](docs/operations/dict.md)         | Check dictionary files without a database                                              |
 
 ### 📘 Dictionary Schemas
 | Dictionary type                                                   | Description                                                        |

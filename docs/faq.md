@@ -151,7 +151,11 @@ If you always use a single PostgreSQL version, the system pg_dump and pg_restore
 
 **Yes**. All dictionary-related parameters accept lists of files.
 
-At startup, pg_anon merges them into a single dictionary internally.
+At startup, pg_anon checks each file and reads the files of one option as one dictionary. If two files have a rule
+with the same target, the rule of the later file has priority; in the sensitive dictionary, rules for the same table
+are merged field by field.
+
+To check the files without a database, use [`pg_anon dict check`](operations/dict.md).
 
 This makes it easy to separate different groups of rules into different files and combine them as needed.
 This is especially helpful for the meta-dictionary, which contains many optional sections.

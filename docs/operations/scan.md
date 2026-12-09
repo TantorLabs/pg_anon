@@ -1,11 +1,13 @@
 # 🔍 Scan
-> [🏠 Home](../../README.md#-operations) | [💾 Dump](dump.md) | [🔬 View Fields](view-fields.md) | [📊 View Data](view-data.md) | [📚 SQL Functions Library](../sql-functions-library.md) 
+> [🏠 Home](../../README.md#-operations) | [💾 Dump](dump.md) | [🔬 View Fields](view-fields.md) | [📊 View Data](view-data.md) | [📖 Dict Check](dict.md) | [📚 SQL Functions Library](../sql-functions-library.md) 
 
 ---
 
 ## Overview
 The **scan** operation analyzes your PostgreSQL database to detect potentially sensitive data and generate dictionaries files.
 It used for dump and repeat scan.
+
+The scan checks its dictionaries before it connects to the database. To check them without a database, use [`pg_anon dict check`](dict.md).
 
 ---
 
@@ -38,9 +40,11 @@ pg_anon create-dict \
 **Partial mode** (`--scan-mode partial`, default) reads the first `--scan-partial-rows` rows where the field is not NULL.
 It reads rows in the order of table storage. On unchanged data, each run reads the same rows.
 
-**Full mode** (`--scan-mode full`) reads all values of each field. The field gets the function of the highest rule of
-the meta-dictionary that matched any of its values, as in partial mode. The result does not depend on the order of
-rows in the table and on the number of connections. See the
+**Full mode** (`--scan-mode full`) may read all values of each field. The field gets the function of the highest rule
+of the meta-dictionary that matched any of its values, as in partial mode. The result does not depend on the order of
+rows in the table and on the number of connections. The scan stops reading a field when no rule can change its
+function. It does not read a field at all when its result is known without its data: by name, in the prepared
+sensitive or non-sensitive dictionary, or by a `scan_func_per_field` rule. See the
 [order of rules](../dicts/meta-dict-schema.md#order-of-checks) of `data_func`.
 
 For a partitioned table, partial mode reads the first rows of each partition.
@@ -53,8 +57,8 @@ For an automated pipeline:
 - Run a full scan from time to time.
 
 Tables and fields in the output dictionaries are sorted. Tables are sorted by schema and table name.
-Fields are sorted by column position. Rules with masks from `--prepared-sens-dict-file` keep their order and go
-after the rules for table names.
+Fields are sorted by column position. `dictionary_exclude` of `--prepared-sens-dict-file` goes to the output as it
+is, each rule once. The output dictionaries pass [`pg_anon dict check`](dict.md).
 
 ---
 
@@ -66,14 +70,13 @@ after the rules for table names.
   has.
 - **Rules for tables that the database does not have are removed.** This is the default. Rules with masks that
   match no table are removed too. The scan also removes the fields that a table does not have. A rule with
-  `sql_condition` stays, also if none of its fields are left. The scan does not write which rules it
-  removed.
+  `sql_condition` stays, also if none of its fields are left.
 
   To keep rules for tables that you will create later, use `--keep-unmatched-prepared-rules`. This is important if
   each scan takes the output of the previous scan as `--prepared-sens-dict-file`: without the option, such rules are
   lost after the first scan.
 - **`dictionary_exclude` does not limit the scan.** The scan reads these tables like any other ones and puts
-  `dictionary_exclude` into the output dictionary as it is. The scan logs it. To leave tables out of the scan, use
+  `dictionary_exclude` into the output dictionary as it is. To leave tables out of the scan, use
   [`skip_rules`](../dicts/meta-dict-schema.md#1-section-skip_rules).
   If the scan finds sensitive fields in such a table, the output has a rule for it. The rule wins over
   `dictionary_exclude`, so the next dump takes the data of this table (masked). A partition that `dictionary_exclude`
@@ -158,7 +161,6 @@ that the output has a rule for each partitioned table.
 | `--internal-operation-id`      | No       | Pre-generated operation ID. If not set, a random UUID is generated.                              |
 | `--version`                    | No       | Show the version number and exit.                                                                |
 
-
 ### Database configuration options:
 
 | Option               | Required | Description                                                         |
@@ -173,14 +175,13 @@ that the output has a rule for each partitioned table.
 | `--db-ssl-cert-file` | No       | Path to the client SSL certificate file.                            |
 | `--db-ssl-ca-file`   | No       | Path to the CA certificate used to verify the server’s certificate. |
 
-
 ### Create-dict (scan) mode options
 
 | Option                         | Required | Description                                                                                                                                                                                                                                                            |
 |--------------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--meta-dict-file`             | Yes      | Input file or file list contains [meta-dictionary](../dicts/meta-dict-schema.md), which was prepared manually. In rules collision case, priority has rules in last file from the list.                                                                                 |
-| `--prepared-sens-dict-file`    | No       | Input file or file list contains [sensitive dictionary](../dicts/sens-dict-schema.md), which was obtained in previous use by option `--output-sens-dict-file` or prepared manually. In rules collision case, priority has rules in last file from the list.            |
-| `--prepared-no-sens-dict-file` | No       | Input file or file list contains [not sensitive dictionary](../dicts/non-sens-dict-schema.md), which was obtained in previous use by option `--output-no-sens-dict-file` or prepared manually. In rules collision case, priority has rules in last file from the list. |
+| `--meta-dict-file`             | Yes      | Input file or comma-separated file list contains [meta-dictionary](../dicts/meta-dict-schema.md), which was prepared manually. If several files are given, the rules of a later file have priority.                                                                                 |
+| `--prepared-sens-dict-file`    | No       | Input file or comma-separated file list contains [sensitive dictionary](../dicts/sens-dict-schema.md), which was obtained in previous use by option `--output-sens-dict-file` or prepared manually. If several files are given, the rules of a later file have priority.            |
+| `--prepared-no-sens-dict-file` | No       | Input file or comma-separated file list contains [not sensitive dictionary](../dicts/non-sens-dict-schema.md), which was obtained in previous use by option `--output-no-sens-dict-file` or prepared manually. If several files are given, the rules of a later file have priority. |
 | `--output-sens-dict-file`      | Yes      | Output file path for saving sensitive dictionary.                                                                                                                                                                                                                      |
 | `--output-no-sens-dict-file`   | No       | Output file path for saving not sensitive dictionary.                                                                                                                                                                                                                  |
 | `--scan-mode`                  | No       | Defines whether to scan all data or only part of it ["full", "partial"] (default "partial").                                                                                                                                                                           |

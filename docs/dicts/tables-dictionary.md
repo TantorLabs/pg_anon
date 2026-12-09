@@ -14,10 +14,10 @@ Use this dictionary when you need to:
 {
     "tables": [
         {
-            "schema": "<schema_name: string>",             # Include only this schema
-            "schema_mask": "<schema_regex_mask: string>",  # Or include schemas matching regex pattern
-            "table": "<table_name: string>",               # Include only this table
-            "table_mask": "<table_regex_mask: string>",    # Or include tables matching regex pattern
+            "schema": "<schema_name: string>",             # The schema of the table
+            "schema_mask": "<schema_regex_mask: string>",  # Or schemas matching a regular expression
+            "table": "<table_name: string>",               # The table. Use table or table_mask
+            "table_mask": "<table_regex_mask: string>",    # Or tables matching a regular expression; "*" means all tables of the schema
         }
     ]
 }
@@ -25,6 +25,9 @@ Use this dictionary when you need to:
 > ⚠️ **Note**
 > - You must use either `schema` or `schema_mask` → not both.
 > - You must use either `table` or `table_mask` → not both.
+> - A mask (`schema_mask`, `table_mask`) is a regular expression. It matches any part of the name: `"users"` matches
+>   `users` and `old_users`. For the whole name, use `^` and `$`: `"^users$"`. One value `"*"` means all names.
+> - `{"tables": []}` is accepted: as a whitelist it means "all tables"; as a blacklist it leaves out nothing.
 
 ---
 

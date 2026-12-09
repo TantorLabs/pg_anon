@@ -62,7 +62,7 @@ CHECK_CASES = {
 def test_first_rule_of_the_list_wins_for_any_order_of_values(section, reverse_values, write_dict, make_context):
     meta_dict, check, values = CHECK_CASES[section]
     ctx = make_context(meta_dict_files=[write_dict(meta_dict)])
-    ctx.read_meta_dict()
+    ctx.read_dicts()
 
     rule = check(CreateDictMode(ctx), ctx.meta_dictionary_obj, values[::-1] if reverse_values else values)
 
@@ -77,7 +77,7 @@ def test_string_rule_above_object_rule_gives_no_function_for_any_order_of_values
 ):
     meta_dict = {"data_const": {"constants": ["Ромашка", {"rule": "Лютик", "anon_func": FUNC_F}]}}
     ctx = make_context(meta_dict_files=[write_dict(meta_dict)])
-    ctx.read_meta_dict()
+    ctx.read_dicts()
     values = ["Ромашка", "Лютик"]
 
     rule = _check_constants(CreateDictMode(ctx), ctx.meta_dictionary_obj, values[::-1] if reverse_values else values)
@@ -100,7 +100,23 @@ def test_rule_object_with_wrong_keys_or_values_is_invalid(section, meta_dict, wr
     ctx = make_context(meta_dict_files=[write_dict(meta_dict)])
 
     with pytest.raises(PgAnonError) as error:
-        ctx.read_meta_dict()
+        ctx.read_dicts()
 
     assert error.value.code == ErrorCode.INVALID_META_DICT
     assert section in error.value.message
+
+
+@pytest.mark.parametrize("reverse_values", [False, True], ids=["forward", "reversed"])
+def test_rule_of_later_file_wins_for_any_order_of_values(reverse_values, write_dict, make_context):
+    """Positions of search rules are counted on the merged list, where the later file goes first."""
+    earlier = write_dict({"data_const": {"constants": ["Ромашка"]}})
+    later = write_dict({"data_const": {"constants": [{"rule": "Лютик", "anon_func": FUNC_F}]}})
+    ctx = make_context(meta_dict_files=[earlier, later])
+    ctx.read_dicts()
+    values = ["Ромашка", "Лютик"]
+
+    rule = _check_constants(CreateDictMode(ctx), ctx.meta_dictionary_obj, values[::-1] if reverse_values else values)
+
+    assert rule is not None
+    assert rule.anon_func == FUNC_F
+    assert rule.position == 0

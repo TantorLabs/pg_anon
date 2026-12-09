@@ -86,6 +86,17 @@ def db_creds(db_params, *, db_name: str) -> dict[str, Any]:
     }
 
 
+SENS_WITH_MASK = """{
+    "dictionary": [
+        {"schema": "hr", "table": "employee", "fields": {"email": "'x'"}},
+        {"schema": "hr", "table_mask": "^emp", "fields": {"phone": "'p'"}},
+    ]
+}
+"""
+SENS_WITH_MASK_PLACE = (4, 26)  # line and column of "table_mask" in SENS_WITH_MASK
+TEMP_PATH_MARKS = ("/tmp", ".py.py", "editor-py")  # noqa: S108 — marks of a temporary file path, not a path in use
+
+
 def dict_entry(name: str, content: str, *, additional_info: str | None = None) -> dict[str, Any]:
     entry: dict[str, Any] = {"name": name, "content": content}
     if additional_info is not None:

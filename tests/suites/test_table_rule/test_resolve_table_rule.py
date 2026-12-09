@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from pg_anon.common.utils import resolve_table_rule
+from pg_anon.common.utils import find_table_rule, resolve_table_rule
 
 E = 'md5("email")'
 N = 'md5("note")'
@@ -52,21 +52,54 @@ def fields_of(table, rules, excludes, ancestors=ANCESTORS):
             id="closest-ancestor-wins-per-field",
         ),
         pytest.param(
-            [mask("sp", "^orders$", fields={"email": E})],
             [],
-            {RU: {"email": E}, ARCHIVE: {"email": E}},
-            id="mask-on-root-covers-partitions-in-other-schema",
+            [mask("sp", "^orders$")],
+            {RU: "excluded", ARCHIVE: "excluded"},
+            id="exclude-mask-on-root-covers-partitions-in-other-schema",
         ),
         pytest.param(
-            [
-                mask("sp_archive", "*", fields={"note": "'A'"}),
-                mask("sp_archive", "2023", fields={"note": "'B'"}),
-            ],
             [],
-            {ARCHIVE: {"note": "'B'"}},
-            id="last-matching-mask-of-one-level",
+            [mask("sp_archive", "*"), mask("sp_archive", "2023")],
+            {ARCHIVE: "excluded", ROOT: None},
+            id="two-exclude-masks-of-one-table",
+        ),
+        pytest.param(
+            [],
+            [mask("sp_archive", "2023"), mask("sp_archive", "*")],
+            {ARCHIVE: "excluded", ROOT: None},
+            id="two-exclude-masks-of-one-table-other-order",
         ),
         pytest.param([], [], {RU: None, ROOT: None}, id="no-rules"),
+        pytest.param(
+            [exact(ROOT, fields={"email": E})],
+            [exact(DEF)],
+            {RU: {"email": E}, DEF: "excluded", ARCHIVE: {"email": E}},
+            id="own-exclude-beats-rule-of-root",
+        ),
+        pytest.param(
+            [exact(ROOT, fields={"email": E})],
+            [exact(ROOT)],
+            {RU: {"email": E}, DEF: {"email": E}, ARCHIVE: {"email": E}},
+            id="rule-beats-exclude-of-the-same-table",
+        ),
+        pytest.param(
+            [exact(ROOT, fields={"email": E})],
+            [mask("sp", "_ru$")],
+            {RU: {"email": E}, DEF: {"email": E}, ARCHIVE: {"email": E}},
+            id="exact-rule-of-root-beats-exclude-mask-of-partition",
+        ),
+        pytest.param(
+            [exact(ROOT, fields={"email": E})],
+            [mask("sp", "^orders$")],
+            {RU: {"email": E}, DEF: {"email": E}, ARCHIVE: {"email": E}},
+            id="exact-rule-of-root-beats-exclude-mask-of-root",
+        ),
+        pytest.param(
+            [exact(RU, fields={"email": E})],
+            [],
+            {RU: {"email": E}, DEF: None, ARCHIVE: None, ROOT: None},
+            id="rule-of-one-partition-does-not-reach-others",
+        ),
     ],
 )
 def test_partition_takes_rule_by_precision_then_level(rules, excludes, expected):
@@ -99,3 +132,28 @@ def test_resolved_rule_does_not_change_the_dictionary():
     resolve(RU, [root, own], [])
     assert root == exact(ROOT, fields={"email": E})
     assert own == exact(RU, fields={"note": "'RU'"})
+
+
+@pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        pytest.param(
+            [mask("sp_archive", "*", sql_condition="false"), mask("sp_archive", "2023", sql_condition="true")],
+            "false",
+            id="first-of-two-masks",
+        ),
+        pytest.param(
+            [mask("sp_archive", "*", sql_condition="true"), exact(ARCHIVE, sql_condition="false")],
+            "false",
+            id="exact-name-before-mask",
+        ),
+        pytest.param(
+            [mask("sp", "^orders$", sql_condition="true"), mask("sp_archive", "*", sql_condition="false")],
+            "false",
+            id="mask-of-own-table-before-mask-of-root",
+        ),
+    ],
+)
+def test_condition_is_taken_from_the_first_matching_rule_of_the_most_precise_step(rules, expected):
+    rule, _ = find_table_rule(ARCHIVE, rules, ANCESTORS)
+    assert rule["sql_condition"] == expected

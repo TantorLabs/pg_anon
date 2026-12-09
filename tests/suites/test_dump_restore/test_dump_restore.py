@@ -88,7 +88,7 @@ async def test_dump_then_restore_preserves_all_tables(
     assert [row["cardholder_name"] for row in cards] == ["ANONYMIZED"]
 
 
-async def test_dump_with_exclude_all_keeps_validated_table(
+async def test_dump_with_exclude_all_keeps_rows_only_of_dictionary_table(
     source_db,
     target_db,
     db_manager,
@@ -102,24 +102,12 @@ async def test_dump_with_exclude_all_keeps_validated_table(
     res = await _restore(pg_anon_runner, db_params, target_db, in_dir=out)
     assert res.result_code == ResultCode.DONE
 
-    # validate-target-tables must pass on the validated table
-    options = build_run_options(
-        [
-            "restore",
-            f"--db-host={db_params.test_db_host}",
-            f"--db-name={target_db}",
-            f"--db-user={db_params.test_db_user}",
-            f"--db-port={db_params.test_db_port}",
-            f"--db-user-password={db_params.test_db_user_password}",
-            f"--config={db_params.test_config}",
-            f"--db-connections-per-process={db_params.db_connections_per_process}",
-            f"--prepared-sens-dict-file={input_dict('exclude_all.py')}",
-            f"--input-dir={out}",
-            "--debug",
-        ]
-    )
-    res = await PgAnonApp(options).validate_target_tables()
-    assert res.result_code == ResultCode.DONE
+    tables_with_rows = []
+    for schema, table in await list_tables(db_manager, target_db):
+        rows = await db_manager.fetch(target_db, f'SELECT count(1) FROM "{schema}"."{table}"')
+        if rows[0][0] > 0:
+            tables_with_rows.append((schema, table))
+    assert tables_with_rows == [("hr", "department")]
 
 
 async def test_sync_struct_restores_empty_tables(

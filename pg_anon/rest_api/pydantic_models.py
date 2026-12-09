@@ -1,8 +1,9 @@
 from typing import Any, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from pg_anon.common.enums import VerboseOptions
+from pg_anon.dicts.rules import mask_error
 from pg_anon.rest_api.enums import DumpMode, RestoreMode, ScanMode
 
 
@@ -29,9 +30,20 @@ class RestoreType(BaseModel):
 #############################################
 # Stateless | Common
 #############################################
+class DictProblemModel(BaseModel):
+    file: str = Field(description="The file name, or the dictionary name of the request.")
+    path: list[str | int] | None = Field(description="Keys and numbers from the root of the dictionary.")
+    line: int | None = Field(description="Line of the problem, from 1.")
+    column: int | None = Field(description="Column of the problem in characters, from 1.")
+    error: str = Field(description="What is wrong.")
+
+
 class ErrorResponse(BaseModel):
     error_code: str
     message: str
+    details: list[DictProblemModel] = Field(
+        default_factory=list, description="Problems of the input dictionaries; empty for other errors."
+    )
 
 
 class DbConnectionParams(BaseModel):
@@ -76,6 +88,9 @@ class StatelessRunnerResponse(BaseModel):
     ended: str | None = None
     error: str | None = None
     error_code: str | None = None
+    error_details: list[DictProblemModel] | None = Field(
+        None, description="Problems of the input dictionaries; empty for other errors, null without an error."
+    )
     run_options: dict[str, Any] | None = None
 
 
@@ -86,6 +101,10 @@ class DictionaryMetadata(BaseModel):
 
 class DictionaryContent(DictionaryMetadata):
     content: str
+
+
+class DictCheckRequest(BaseModel):
+    dict_contents: list[DictionaryContent] = Field(min_length=1)
 
 
 #############################################
@@ -264,6 +283,15 @@ class ViewFieldsRequest(BaseModel):
 
     orm_dict_content: str | None = None
 
+    @field_validator("schema_mask", "table_mask")
+    @classmethod
+    def check_mask(cls, value: str | None) -> str | None:
+        """Reject a broken regular expression before the request runs; "*" means all names."""
+        error = mask_error(value) if value else None
+        if error:
+            raise ValueError(error)
+        return value
+
 
 class ViewFieldsContent(BaseModel):
     schema_name: str
@@ -299,6 +327,7 @@ class ViewDataContent(BaseModel):
     table_name: str
     field_names: list[str]
     total_rows_count: int
+    table_rows_count: int
     rows_before: list[list[str]]
     rows_after: list[list[str]]
 

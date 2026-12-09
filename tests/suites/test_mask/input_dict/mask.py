@@ -1,8 +1,8 @@
 {
     "dictionary": [
         {
-            "schema_mask": "^hr$",
-            "table_mask":  "^employee$",
+            "schema": "hr",
+            "table":  "employee",
             "fields": {
                 "email":  "'masked@example.com'::citext",
                 "phone":  "'+70000000000'",
@@ -10,8 +10,8 @@
             }
         },
         {
-            "schema_mask": "^billing$",
-            "table_mask":  "^payment_card$",
+            "schema": "billing",
+            "table":  "payment_card",
             "fields": {
                 "cardholder_name": "'ANON'",
                 "pan_last4":       "'0000'"

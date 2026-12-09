@@ -42,17 +42,17 @@ def _options(db_params, source_db, dict_file, schema: str, table: str) -> list[s
     ]
 
 
-async def _view_data(db_params, source_db, tmp_path, sens_dict, schema, table) -> tuple[list[dict], int]:
+async def _view_data(db_params, source_db, tmp_path, sens_dict, schema, table) -> tuple[list[dict], tuple[int, int]]:
     dict_file = tmp_path / "sens_dict.py"
     dict_file.write_text(repr(sens_dict))
     executor = ViewDataMode(
         PgAnonApp(build_run_options(_options(db_params, source_db, dict_file, schema, table))).context
     )
     await executor.run()
-    await executor.get_rows_count()
+    await executor.load_rows_counts()
     names = [name.removeprefix("* ") for name in executor.field_names]
     rows = [dict(zip(names, row, strict=True)) for row in executor.data]
-    return rows, executor.rows_count
+    return rows, (executor.rows_count, executor.table_rows_count)
 
 
 def _partition(row: dict) -> str:
@@ -84,19 +84,20 @@ async def test_view_data_of_partition_uses_rule_of_partitioned_table(source_db, 
 
 
 async def test_view_data_of_inherits_child_ignores_parent_rule(source_db, db_params, tmp_path):
-    rows, _ = await _view_data(
+    rows, counts = await _view_data(
         db_params, source_db, tmp_path, {"dictionary": [rule(CONTACT, info=I)]}, "sp_crm", "person"
     )
     assert len(rows) == 5
+    assert counts == (5, 5)
     assert all(row["info"].startswith("+7 900") for row in rows)
 
 
 async def test_view_data_of_inherits_parent_shows_only_its_own_rows(source_db, db_params, tmp_path):
-    rows, rows_count = await _view_data(
+    rows, counts = await _view_data(
         db_params, source_db, tmp_path, {"dictionary": [rule(CONTACT, info=I)]}, "sp_crm", "contact"
     )
     assert len(rows) == 5
-    assert rows_count == 5
+    assert counts == (5, 5)
     assert {row["info"] for row in rows} == {hashlib.md5(b"n/a").hexdigest()}  # noqa: S324
 
 
@@ -150,3 +151,13 @@ async def test_view_data_of_partitioned_table_without_data_in_partitions_fails(s
 
     assert res.result_code == ResultCode.FAIL
     assert res.exception.code == ErrorCode.TABLE_EXCLUDED
+
+
+@pytest.mark.min_pg(100000)
+async def test_view_data_of_empty_table_has_no_rows(source_db, db_params, tmp_path):
+    sens_dict = {"dictionary": [{"schema": "sp", "table": "empty_root", "fields": {"email": "'x'"}}]}
+
+    rows, counts = await _view_data(db_params, source_db, tmp_path, sens_dict, "sp", "empty_root")
+
+    assert rows == []
+    assert counts == (0, 0)

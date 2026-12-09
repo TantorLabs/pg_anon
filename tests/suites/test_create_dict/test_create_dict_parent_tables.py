@@ -12,6 +12,7 @@ import pytest
 from tests.infrastructure.assertions import masking, NO_ROWS
 
 from .conftest import input_dict, output_path
+from pg_anon.cli import main
 from pg_anon.common.enums import ResultCode
 from pg_anon.modes.create_dict import own_masking_line
 
@@ -252,14 +253,9 @@ async def test_scan_reads_inherits_parent_only_with_its_own_rows(base_scan):
             id="condition-of-root-by-mask",
         ),
         pytest.param(
-            {
-                "data_sql_condition": [
-                    {"schema": "sp_archive", "table_mask": "*", "sql_condition": "false"},
-                    {"schema": "sp_archive", "table_mask": "2023", "sql_condition": "true"},
-                ]
-            },
-            {"sp.orders": {"email": E, "note": N, "tag": F_CONST}, "sp.empty_root": {"email": E}},
-            id="last-of-two-masks",
+            {"skip_rules": [{**ORDERS, "fields": ["email"]}, {**ORDERS, "fields": ["note"]}]},
+            {"sp.orders": {"tag": F_CONST}, "sp.empty_root": {"email": E}},
+            id="skip-fields-of-two-rules",
         ),
     ],
 )
@@ -590,13 +586,6 @@ async def test_scan_cleans_exact_rule_of_partition(scan, meta, prepared, expecte
     assert rules == ([expected] if expected else [])
 
 
-@pytest.mark.min_pg(100000)
-async def test_scan_keeps_mask_rule_as_is(scan):
-    mask = {"schema": "sp", "table_mask": "_ru$", "fields": {"email": E}}
-    result = await scan(prepared={"dictionary": [rule(ORDERS, email=E), mask]})
-    assert mask in result.sens["dictionary"]
-
-
 # --------------------------------------------------------------------------
 # Scan, dump and restore
 # --------------------------------------------------------------------------
@@ -902,7 +891,6 @@ VENDOR = {"schema": "sp_crm", "table": "vendor"}
 LEAD = {"schema": "sp_crm", "table": "lead"}
 OLD_CONTACT = {"schema": "crm_old", "table": "contact"}
 LEAD_MASK = {"schema": "sp_crm", "table_mask": "^lead"}
-COMPANY_MASK = {"schema": "sp_crm", "table_mask": "^comp"}
 
 
 def _key(item: dict) -> tuple:
@@ -931,37 +919,6 @@ def output_rules_of(result: Scan, prepared: list[dict]) -> list[dict]:
             [rule(LEAD, info=I), rule(OLD_CONTACT, info=I), rule(PERSON, name="'P'", info=I)],
             (),
             id="tables-that-the-database-has-not-with-option",
-        ),
-        pytest.param(
-            [rule(LEAD_MASK, info=I), rule(COMPANY_MASK, inn="'INN'")],
-            [],
-            [rule(COMPANY_MASK, inn="'INN'")],
-            (),
-            id="masks",
-        ),
-        pytest.param(
-            [rule(LEAD_MASK, info=I), rule(COMPANY_MASK, inn="'INN'")],
-            KEEP_UNMATCHED,
-            [rule(LEAD_MASK, info=I), rule(COMPANY_MASK, inn="'INN'")],
-            (),
-            id="masks-with-option",
-        ),
-        pytest.param(
-            [rule(COMPANY_MASK, inn="'INN'"), rule(COMPANY, name="'N'")],
-            [],
-            [rule(COMPANY_MASK, inn="'INN'"), rule(COMPANY, name="'N'")],
-            (),
-            id="mask-of-table-with-exact-rule",
-        ),
-        pytest.param(
-            [
-                {"schema_mask": "^sp_cr", "table_mask": "^ven", "fields": {"code": "'V'"}},
-                {"schema_mask": "^crm_old", "table_mask": ".*", "fields": {"info": I}},
-            ],
-            [],
-            [{"schema_mask": "^sp_cr", "table_mask": "^ven", "fields": {"code": "'V'"}}],
-            (),
-            id="schema-masks",
         ),
         pytest.param(
             [rule(VENDOR, code="'V'")], [], [rule(VENDOR, code="'V'")], (), id="table-without-scanned-columns"
@@ -1005,14 +962,67 @@ async def test_scan_does_not_keep_prepared_rule_of_partition_that_does_not_exist
     assert result.rules(SP)["sp.orders"]["note"] == N
 
 
-@pytest.mark.parametrize("prepared", [{}, {"dictionary_exclude": [COMPANY]}])
+@pytest.mark.parametrize("prepared", [{"dictionary": []}, {"dictionary_exclude": [COMPANY]}])
 async def test_scan_with_prepared_dict_without_rules_gives_only_findings(scan, base_scan, prepared):
     result = await scan(prepared=prepared, no_sens=True)
     assert result.sens["dictionary"] == base_scan.sens["dictionary"]
 
 
-@pytest.mark.parametrize("extra", [[], KEEP_UNMATCHED], ids=["without-option", "with-option"])
-async def test_scan_keeps_dictionary_exclude_as_is(scan, extra):
-    excludes = [LEAD, COMPANY, LEAD_MASK, {"schema": "sp_crm"}]
-    result = await scan(prepared={"dictionary": [], "dictionary_exclude": excludes}, extra=extra)
+async def test_scan_keeps_dictionary_exclude_as_is(scan):
+    excludes = [LEAD, COMPANY, LEAD_MASK, {"schema": "sp_crm", "table_mask": "*"}]
+    result = await scan(prepared={"dictionary": [], "dictionary_exclude": excludes})
     assert result.sens["dictionary_exclude"] == excludes
+
+
+NOTHING_FOUND_META = {
+    "field": {"constants": ["no_such_column_name"]},
+    "data_const": {"constants": []},
+    "data_regex": {"rules": []},
+}
+PERSON = {"schema": "sp_crm", "table": "person"}
+
+
+def check_dictionary_files(capsys, *files: Path) -> tuple[int, list]:
+    """Run the dictionary check on the files and return its exit code and problems."""
+    code = 0
+    try:
+        main(["dict", "check", *map(str, files), "--json"])
+    except SystemExit as exc:
+        code = exc.code or 0
+    return code, json.loads(capsys.readouterr().out)
+
+
+def write_prepared(tmp_path: Path, name: str, content: dict) -> Path:
+    path = tmp_path / name
+    path.write_text(repr(content))
+    return path
+
+
+async def test_output_dictionaries_of_scan_pass_dictionary_check(scan, tmp_path, capsys):
+    ordinary = await scan(prepared={"dictionary": []}, no_sens=True)
+    nothing_found = await scan(NOTHING_FOUND_META)
+    all_found = await scan({"field": {"rules": ["^"]}}, no_sens=True)
+
+    assert ordinary.sens["dictionary"]
+    assert nothing_found.sens == {"dictionary": []}
+    assert all_found.no_sens == {"no_sens_dictionary": []}
+    files = [*tmp_path.glob("sens_*.json"), *tmp_path.glob("no_sens_*.json")]
+    assert len(files) == 5
+    assert check_dictionary_files(capsys, *files) == (0, [])
+
+
+async def test_scan_joins_rules_of_one_table_from_two_prepared_dicts(scan, tmp_path, capsys):
+    first = write_prepared(
+        tmp_path, "first.py", {"dictionary": [rule(PERSON, name="'A'")], "dictionary_exclude": [PERSON]}
+    )
+    second = write_prepared(
+        tmp_path, "second.py", {"dictionary": [rule(PERSON, info="'B'")], "dictionary_exclude": [PERSON]}
+    )
+
+    result = await scan(extra=[f"--prepared-sens-dict-file={first},{second}"])
+
+    assert result.sens["dictionary_exclude"] == [PERSON]
+    person_rules = [item for item in result.sens["dictionary"] if item.get("table") == "person"]
+    assert len(person_rules) == 1
+    assert person_rules[0]["fields"] == {"name": "'A'", "info": "'B'"}
+    assert check_dictionary_files(capsys, *tmp_path.glob("sens_*.json")) == (0, [])

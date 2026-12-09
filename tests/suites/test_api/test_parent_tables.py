@@ -98,10 +98,12 @@ async def test_preview_does_not_apply_inherits_parent_rule_to_children(api_clien
 
 
 async def test_rest_view_data_of_inherits_parent_shows_only_its_own_rows(api_client, api_source_db, db_params):
+    ids = ["1", "2"]
+    contact_rule = {**rule(CONTACT, info=I), "sql_condition": "id <= 2"}
     body = build_view_data_request(
         db_params=db_params,
         db_name=api_source_db,
-        sens_dict=repr({"dictionary": [rule(CONTACT, info=I)]}),
+        sens_dict=repr({"dictionary": [contact_rule]}),
         schema_name="sp_crm",
         table_name="contact",
         limit=50,
@@ -109,22 +111,35 @@ async def test_rest_view_data_of_inherits_parent_shows_only_its_own_rows(api_cli
     resp = await api_client.post("/api/stateless/view-data", json=body)
     assert resp.status == 200
     content = (await resp.json())["content"]
-    assert content["total_rows_count"] == 5
-    assert len(content["rows_before"]) == len(content["rows_after"]) == 5
+    id_idx = content["field_names"].index("id")
+    assert sorted(row[id_idx] for row in content["rows_before"]) == ids
+    assert [row[id_idx] for row in content["rows_before"]] == [row[id_idx] for row in content["rows_after"]]
+    assert content["total_rows_count"] == len(ids)
+    assert content["table_rows_count"] == 5
 
 
 def _md5(value: str) -> str:
     return hashlib.md5(value.encode()).hexdigest()  # noqa: S324
 
 
+DUMPED_ORDERS = "SELECT id FROM sp.orders_2024_def UNION ALL SELECT id FROM sp.orders_2024_ru WHERE id % 2 = 0"
+
+
 @pytest.mark.min_pg(100000)
 async def test_rest_view_data_of_partitioned_table_shows_each_partition_by_its_rule(
     api_client, api_source_db, db_params, db_manager
 ):
+    sens_dict = {
+        "dictionary": [
+            rule(ORDERS, email=E, note=N),
+            {**rule(RU, note="'RU'"), "sql_condition": "id % 2 = 0"},
+        ],
+        "dictionary_exclude": [{"schema": "sp_archive", "table": "orders_2023"}],
+    }
     body = build_view_data_request(
         db_params=db_params,
         db_name=api_source_db,
-        sens_dict=repr({"dictionary": [rule(ORDERS, email=E, note=N), rule(RU, note="'RU'")]}),
+        sens_dict=repr(sens_dict),
         schema_name="sp",
         table_name="orders",
         limit=50,
@@ -132,18 +147,18 @@ async def test_rest_view_data_of_partitioned_table_shows_each_partition_by_its_r
     resp = await api_client.post("/api/stateless/view-data", json=body)
     assert resp.status == 200
     content = (await resp.json())["content"]
-    assert content["total_rows_count"] == 20
+    expected_ids = sorted(str(row["id"]) for row in await db_manager.fetch(api_source_db, DUMPED_ORDERS))
+    assert content["total_rows_count"] == len(expected_ids)
+    assert content["table_rows_count"] == 20
     names = content["field_names"]
     before = [dict(zip(names, row, strict=True)) for row in content["rows_before"]]
     after = [dict(zip(names, row, strict=True)) for row in content["rows_after"]]
-    assert len(before) == 20
+    assert sorted(row["id"] for row in before) == expected_ids
     assert [row["id"] for row in before] == [row["id"] for row in after]
 
     ru_rows = await db_manager.fetch(api_source_db, "SELECT id FROM sp.orders_2024_ru")
     ru_ids = {str(row["id"]) for row in ru_rows}
-    source = {row["id"]: row for row in before}
-    for row in after:
-        original = source[row["id"]]
+    for original, row in zip(before, after, strict=True):
         assert row["email"] == _md5(original["email"]), row["id"]
         expected_note = "RU" if row["id"] in ru_ids else _md5(original["note"])
         assert row["note"] == expected_note, row["id"]

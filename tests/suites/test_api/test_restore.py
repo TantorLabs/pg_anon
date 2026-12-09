@@ -181,6 +181,7 @@ async def test_restore_missing_input_dir_returns_error_webhook(
     assert terminal["status"] == "error", terminal
     assert terminal["error"]
     assert terminal["error_code"]
+    assert terminal["error_details"] == []
 
 
 async def test_restore_keeps_only_selected_schema(

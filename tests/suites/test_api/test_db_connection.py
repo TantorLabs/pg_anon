@@ -27,3 +27,4 @@ async def test_check_connection_unknown_db_returns_400(api_client, db_params):
     assert resp.status == 400
     body = await resp.json()
     assert body["error_code"] == "DB_CONNECTION_FAILED"
+    assert body["details"] == []

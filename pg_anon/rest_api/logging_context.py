@@ -9,8 +9,8 @@ from concurrent_log_handler import ConcurrentRotatingFileHandler
 
 from pg_anon.common.constants import LOGS_FILE_NAME
 
-REST_API_LOGGER_NAME = "rest_api"
-WEBHOOK_LOGGER_NAME = "rest_api.callbacks.webhook"
+REST_API_LOGGER_NAME = "pg_anon.rest_api"
+WEBHOOK_LOGGER_NAME = "pg_anon.rest_api.callbacks.webhook"
 
 operation_id_var: ContextVar[str | None] = ContextVar("operation_id", default=None)
 web_debug_var: ContextVar[bool] = ContextVar("web_debug", default=False)

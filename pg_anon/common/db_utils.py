@@ -950,37 +950,60 @@ def _column_expression(column_info: Record, table_rule: dict | None) -> str:
     return f'{field_anon_rule}::"{column_info["udt_schema"]}"."{column_info["udt_name"]}" as "{column_name}"'
 
 
-class PartitionRule(NamedTuple):
+class ViewDataSource(NamedTuple):
     schema: str
     table: str
     rule: dict | None
+    only: bool = False
 
 
-def get_partitions_view_query(fields_list: list[Record], partitions: list[PartitionRule]) -> str:
-    """Build the query that shows the rows of partitions, each masked by its rule, in the columns of their root."""
+def raw_value_alias(index: int) -> str:
+    """Name of the column with the value as it is, next to the masked one, in the view-data query."""
+    return f"pg_anon_raw_{index}"
+
+
+def _view_data_table(source: ViewDataSource) -> str:
+    return f'"{source.schema}"."{source.table}"'
+
+
+def _view_data_from(source: ViewDataSource) -> str:
+    text = f"FROM {'ONLY ' if source.only else ''}{_view_data_table(source)}"
+    sql_condition = source.rule.get("sql_condition") if source.rule else None
+    if sql_condition:
+        text += f"\nWHERE {_strip_leading_where(sql_condition)}"
+    return text
+
+
+def get_view_data_query(fields_list: list[Record], sources: list[ViewDataSource]) -> str:
+    """Build the view-data query: each row has the masked values and, after them, the same values as they are."""
     columns = [column for column in fields_list if column["is_generated"] != "ALWAYS"]
-    sort_columns = [column["column_name"] for column in columns if column["is_nullable"].lower() == "yes"]
-    names = ", ".join(f'"{column["column_name"]}"' for column in columns)
-
+    # sorted by all nullable columns, generated ones too, as the dump query and 1.12.0 do
+    sort_columns = [column["column_name"] for column in fields_list if column["is_nullable"].lower() == "yes"]
+    names = [f'"{column["column_name"]}"' for column in columns]
+    raw_aliases = [f'"{raw_value_alias(i)}"' for i in range(len(columns))]
     sort_aliases = [f'"pg_anon_sort_{i}"' for i in range(len(sort_columns))]
 
     parts = []
-    for schema, table, table_rule in partitions:
-        table_name_full = f'"{schema}"."{table}"'
-        expressions = [_column_expression(column, table_rule) for column in columns]
-        # sort by the values before masking, as for one table
+    for source in sources:
+        table_name_full = _view_data_table(source)
+        expressions = [_column_expression(column, source.rule) for column in columns]
+        for column, alias in zip(columns, raw_aliases, strict=True):
+            expressions.append(f'{table_name_full}."{column["column_name"]}" AS {alias}')
+        # sort by the values before masking: equal masked values must not change the order
         for name, alias in zip(sort_columns, sort_aliases, strict=True):
             expressions.append(f'{table_name_full}."{name}" AS {alias}')
-        part = f"SELECT {', '.join(expressions)}\nFROM {table_name_full}"
-        sql_condition = table_rule.get("sql_condition") if table_rule else None
-        if sql_condition:
-            part += f"\nWHERE {_strip_leading_where(sql_condition)}"
-        parts.append(part)
+        parts.append(f"SELECT {', '.join(expressions)}\n{_view_data_from(source)}")
 
-    query = f"SELECT {names}\nFROM (\n" + "\nUNION ALL\n".join(parts) + "\n) AS partition_rows"
+    query = f"SELECT {', '.join(names + raw_aliases)}\nFROM (\n" + "\nUNION ALL\n".join(parts) + "\n) AS view_rows"
     if sort_columns:
         query += " ORDER BY " + ", ".join(f"{alias} NULLS LAST" for alias in sort_aliases)
     return query
+
+
+def get_view_data_count_query(sources: list[ViewDataSource]) -> str:
+    """Build the query that counts the rows of the view-data query."""
+    parts = [f"SELECT 1\n{_view_data_from(source)}" for source in sources]
+    return "SELECT count(*)\nFROM (\n" + "\nUNION ALL\n".join(parts) + "\n) AS view_rows"
 
 
 async def get_partition_leaves(connection: Connection, schema: str, table: str) -> list[tuple[str, str]]:

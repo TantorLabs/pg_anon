@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import ast
+import argparse
 import concurrent.futures
 import decimal
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import traceback
@@ -29,6 +30,7 @@ from pg_anon.common.constants import (
     TRACEBACK_LINES_COUNT,
 )
 from pg_anon.common.errors import ErrorCode, PgAnonError
+from pg_anon.dicts.rules import find_exact_and_mask_rule, rule_matches
 from pg_anon.logger import get_logger
 
 logger = get_logger()
@@ -168,11 +170,14 @@ def to_json(obj, formatted: bool = False) -> str | bytes:  # noqa: ANN001
 
 
 def parse_comma_separated_list(value: str | None = None) -> list[str] | None:
-    """Parse a comma-separated string into a list of strings."""
+    """Parse a comma-separated list of files; spaces around the names and empty items are dropped."""
     if not value:
         return None
 
-    return list(value.split(","))
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("the list of files is empty")
+    return names
 
 
 def parse_pattern_list(value: str | None = None) -> list[str] | None:
@@ -199,59 +204,6 @@ def parse_pattern_list(value: str | None = None) -> list[str] | None:
     return [item for item in items if item]
 
 
-def get_dict_rule_for_table(dictionary_rules: list[dict], schema: str, table: str) -> dict | None:
-    """Find matching rules for a table in the prepared dictionary."""
-    result = None
-
-    for rule in dictionary_rules:
-        schema_matched = False
-        table_matched = False
-        schema_mask_matched = False
-        table_mask_matched = False
-
-        if "schema" in rule and schema == rule["schema"]:
-            schema_matched = True
-
-        if "table" in rule and table == rule["table"]:
-            table_matched = True
-
-        if schema_matched and table_matched:
-            return rule
-
-        if "schema_mask" in rule and (
-            rule["schema_mask"] == "*" or re.search(safe_compile(rule["schema_mask"]), schema) is not None
-        ):
-            schema_mask_matched = True
-
-        if "table_mask" in rule and (
-            rule["table_mask"] == "*" or re.search(safe_compile(rule["table_mask"]), table) is not None
-        ):
-            table_mask_matched = True
-
-        if schema_mask_matched and table_matched:
-            result = rule
-        if schema_matched and table_mask_matched:
-            result = rule
-        if schema_mask_matched and table_mask_matched:
-            result = rule
-
-    return result
-
-
-def _find_exact_and_mask_rule(table: tuple[str, str], rules: list[dict]) -> tuple[dict | None, dict | None]:
-    """Find the first exact rule and the last mask rule for a table, as get_dict_rule_for_table does."""
-    schema, name = table
-    exact = None
-    masked = None
-    for rule in rules:
-        if rule.get("schema") == schema and rule.get("table") == name:
-            if exact is None:
-                exact = rule
-        elif get_dict_rule_for_table([rule], schema, name) is not None:
-            masked = rule
-    return exact, masked
-
-
 def _precision_steps(
     table: tuple[str, str],
     rules: list[dict],
@@ -262,7 +214,7 @@ def _precision_steps(
     exact_steps = []
     mask_steps = []
     for level in levels:
-        exact, masked = _find_exact_and_mask_rule(level, rules)
+        exact, masked = find_exact_and_mask_rule(level, rules)
         exact_steps.append((exact, level))
         mask_steps.append((masked, level))
     return exact_steps + mask_steps
@@ -277,6 +229,19 @@ def find_table_rule(
     for rule, level in _precision_steps(table, rules, partition_ancestors):
         if rule is not None:
             return rule, level
+    return None
+
+
+def find_field_rule(
+    table: tuple[str, str],
+    field: str,
+    rules: list[dict],
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+) -> dict | None:
+    """Find the most exact rule of the table or its partitioned tables that names the field."""
+    for rule, _ in _precision_steps(table, rules, partition_ancestors):
+        if rule is not None and field in rule.get("fields", {}):
+            return rule
     return None
 
 
@@ -300,23 +265,18 @@ def resolve_table_rule(
 
 
 def _merge_rules(rules: list[dict]) -> dict:
-    """Merge rules by fields: the first rule that names a field gives its function and its file name."""
+    """Merge rules by fields: the first rule that names a field gives its function."""
     if len(rules) == 1:
         return rules[0]
 
     merged = {key: value for key, value in rules[0].items() if key != "sql_condition"}
     merged["fields"] = {}
-    field_files = {}
     for rule in rules:
         for field, function in rule.get("fields", {}).items():
             if field not in merged["fields"]:
                 merged["fields"][field] = function
-                field_files[field] = rule.get("dict_file_name")
         if rule.get("sql_condition") and "sql_condition" not in merged:
             merged["sql_condition"] = rule["sql_condition"]
-    # view-fields shows the file each field function comes from
-    if any(field_files.values()):
-        merged["field_dict_file_names"] = field_files
     return merged
 
 
@@ -462,7 +422,7 @@ def table_matches_rules(
     if not rules:
         return False
     names = [table, *(ancestors or {}).get(table, [])]
-    return any(get_dict_rule_for_table(rules, *name) for name in names)
+    return any(rule_matches(rule, *name) for name in names for rule in rules)
 
 
 def filter_db_tables(
@@ -520,10 +480,8 @@ def log_rules_for_parent_tables(
             children.setdefault(ancestor, set()).add(table)
 
     for rule in rules or []:
-        covered = {
-            table for parent, below in children.items() if get_dict_rule_for_table([rule], *parent) for table in below
-        }
-        count = sum(1 for table in covered if not get_dict_rule_for_table([rule], *table))
+        covered = {table for parent, below in children.items() if rule_matches(rule, *parent) for table in below}
+        count = sum(1 for table in covered if not rule_matches(rule, *table))
         if count:
             noun = "child table is" if count == 1 else "child tables are"
             logger.info("The rule %s matches a parent table: %s %s %s too.", json.dumps(rule), count, noun, action)
@@ -542,7 +500,7 @@ def warn_rules_without_tables(
     unmatched = [
         json.dumps(rule, ensure_ascii=False)
         for rule in rules or []
-        if not any(get_dict_rule_for_table([rule], *table) for table in table_list)
+        if not any(rule_matches(rule, *table) for table in table_list)
     ]
     if len(unmatched) <= limit:
         for rule in unmatched:
@@ -628,50 +586,25 @@ def save_json_file(file_path: str | Path, data: dict, compact: bool = False) -> 
             out_file.write(json.dumps(data, indent=4, ensure_ascii=False))
 
 
-def read_dict_data(data: str, dict_name: str | Path) -> dict[str, Any] | None:
-    """Parse a string as a Python literal and validate it is a dictionary."""
-    try:
-        dict_data = ast.literal_eval(data)
-    except Exception as ex:
-        raise PgAnonError(ErrorCode.INVALID_DICT_FILE, f"Can't read data from file: {dict_name}") from ex
-
-    if not dict_data:
-        return None
-
-    if not isinstance(dict_data, dict):
-        raise PgAnonError(ErrorCode.INVALID_DICT_FILE, f"Received non-dictionary structure from file: {dict_name}")
-
-    return dict_data
-
-
-def _rule_name(rule: dict) -> str:
-    """Name a sens dictionary rule as schema.table, or by its schema and table keys."""
-    if "schema" in rule and "table" in rule:
-        return f"{rule['schema']}.{rule['table']}"
-    keys = ("schema", "schema_mask", "table", "table_mask")
-    return ", ".join(f"{key}={rule[key]}" for key in keys if key in rule)
-
-
-def check_no_raw_sql(dict_data: dict, dict_name: str | Path) -> None:
-    """Raise an error if any rule of a sens dictionary has the removed raw_sql key."""
-    invalid_rules = [_rule_name(rule) for rule in dict_data.get("dictionary", []) if "raw_sql" in rule]
-    if invalid_rules:
-        raise PgAnonError(
-            ErrorCode.INVALID_DICT_FILE,
-            "raw_sql is no longer supported: rewrite the rule with fields and sql_condition. "
-            f"File {dict_name}, rules with raw_sql: {'; '.join(invalid_rules)}",
-        )
-
-
-def read_dict_data_from_file(dictionary_file_path: Path) -> dict[str, Any] | None:
-    """Read and parse dictionary data from a file."""
-    with dictionary_file_path.open() as dictionary_file:
-        data = dictionary_file.read().strip()
-
-    if not data:
-        return None
-
-    return read_dict_data(data, dictionary_file_path)
+def save_input_dicts(options: RunOptions) -> None:
+    """Copy the input dictionary files to the run folder; a file that cannot be read is skipped."""
+    input_dict_files = [
+        *(options.meta_dict_files or []),
+        *(options.prepared_sens_dict_files or []),
+        *(options.prepared_no_sens_dict_files or []),
+        *(options.partial_tables_dict_files or []),
+        *(options.partial_tables_exclude_dict_files or []),
+    ]
+    input_dicts_dir = Path(options.run_dir) / "input"
+    input_dicts_dir.mkdir(parents=True, exist_ok=True)
+    for dict_file in input_dict_files:
+        path = Path(dict_file)
+        # the reading of dictionaries reports such a file as a dictionary error
+        try:
+            if path.is_file():
+                shutil.copy2(path, input_dicts_dir / path.name)
+        except OSError:
+            pass
 
 
 def save_dicts_info_file(options: RunOptions) -> None:
@@ -679,11 +612,11 @@ def save_dicts_info_file(options: RunOptions) -> None:
 
     def serialize_dict(file_path: str) -> dict[str, Any] | None:
         path = Path(file_path)
-        if not path.exists():
+        # the dictionary error is already in the log: a file that cannot be read is saved as missing
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
             return None
-
-        with path.open() as file:
-            content = file.read().strip()
 
         return {"name": path.name, "content": content}
 

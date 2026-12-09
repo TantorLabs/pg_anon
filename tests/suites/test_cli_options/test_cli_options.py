@@ -240,8 +240,10 @@ async def test_sens_dict_with_raw_sql_stops_mode_before_any_output(
     elif mode == "view-fields":
         args += ["--schema-name=billing"]
     else:
+        meta_file = tmp_path / "meta.py"
+        meta_file.write_text(repr({"field": {"rules": ["^email$"]}}))
         args += [
-            f"--meta-dict-file={input_dict('empty.py')}",
+            f"--meta-dict-file={meta_file}",
             f"--output-sens-dict-file={sens_out}",
             f"--output-no-sens-dict-file={no_sens_out}",
             connections,
@@ -251,8 +253,8 @@ async def test_sens_dict_with_raw_sql_stops_mode_before_any_output(
 
     assert res.result_code == ResultCode.FAIL
     assert str(res.exception.code) == "INVALID_DICT_FILE"
-    assert str(res.exception).startswith("raw_sql is no longer supported")
-    assert f"File {dict_file}, rules with raw_sql: billing.customer" in str(res.exception)
+    assert 'dictionary[0].raw_sql: "raw_sql" is no longer supported' in str(res.exception)
+    assert f"ERROR {dict_file}:" in str(res.exception)
     if mode == "dump":
         assert not out_dir.exists()
     if mode == "dump_over_old_dump":

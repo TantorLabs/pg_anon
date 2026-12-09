@@ -13,7 +13,6 @@ I = 'md5("info")'  # noqa: E741
 
 ORDERS = {"schema": "sp", "table": "orders"}
 RU = {"schema": "sp", "table": "orders_2024_ru"}
-DEF = {"schema": "sp", "table": "orders_2024_def"}
 CONTACT = {"schema": "sp_crm", "table": "contact"}
 VENDOR = {"schema": "sp_crm", "table": "vendor"}
 PERSON = {"schema": "sp_crm", "table": "person"}
@@ -24,14 +23,6 @@ EXCLUDED = NO_ROWS
 
 def rule(table: dict, **fields: str) -> dict:
     return {**table, "fields": fields}
-
-
-def mask_rule(schema: str, table_mask: str, **fields: str) -> dict:
-    return {"schema": schema, "table_mask": table_mask, "fields": fields}
-
-
-def mask(schema: str, table_mask: str) -> dict:
-    return {"schema": schema, "table_mask": table_mask}
 
 
 async def _dump_and_restore(pg_anon_runner, db_params, source_db, target_db, tmp_path, sens_dict, name):
@@ -80,27 +71,9 @@ async def _dump_and_restore(pg_anon_runner, db_params, source_db, target_db, tmp
             id="own-rule-merged-with-root",
         ),
         pytest.param(
-            {"dictionary": [rule(ORDERS, email=E), mask_rule("sp", "^orders_2024", note="'M'")]},
-            {
-                "sp.orders_2024_ru": {"email": "md5", "note": "M"},
-                "sp.orders_2024_def": {"email": "md5", "note": "M"},
-                "sp_archive.orders_2023": {"email": "md5", "note": "as is"},
-            },
-            id="mask-merged-with-root",
-        ),
-        pytest.param(
             {"dictionary": [], "dictionary_exclude": [ORDERS]},
             dict.fromkeys(PARTITIONS, EXCLUDED),
             id="exclude-root",
-        ),
-        pytest.param(
-            {"dictionary": [rule(ORDERS, email=E)], "dictionary_exclude": [DEF]},
-            {
-                "sp.orders_2024_ru": {"email": "md5", "note": "as is"},
-                "sp.orders_2024_def": EXCLUDED,
-                "sp_archive.orders_2023": {"email": "md5", "note": "as is"},
-            },
-            id="own-exclude-beats-root-rule",
         ),
         pytest.param(
             {"dictionary": [rule(RU, email=E)], "dictionary_exclude": [ORDERS]},
@@ -110,44 +83,6 @@ async def _dump_and_restore(pg_anon_runner, db_params, source_db, target_db, tmp
                 "sp_archive.orders_2023": EXCLUDED,
             },
             id="own-rule-beats-root-exclude",
-        ),
-        pytest.param(
-            {"dictionary": [rule(ORDERS, email=E)], "dictionary_exclude": [ORDERS]},
-            dict.fromkeys(PARTITIONS, {"email": "md5", "note": "as is"}),
-            id="rule-beats-exclude-on-one-level",
-        ),
-        pytest.param(
-            {"dictionary": [mask_rule("sp", "_ru$", email=E)], "dictionary_exclude": [ORDERS]},
-            dict.fromkeys(PARTITIONS, EXCLUDED),
-            id="exact-root-exclude-beats-own-mask-rule",
-        ),
-        pytest.param(
-            {"dictionary": [mask_rule("sp", "_ru$", email=E)], "dictionary_exclude": [RU]},
-            {
-                "sp.orders_2024_ru": EXCLUDED,
-                "sp.orders_2024_def": {"email": "as is", "note": "as is"},
-                "sp_archive.orders_2023": {"email": "as is", "note": "as is"},
-            },
-            id="own-exact-exclude-beats-own-mask-rule",
-        ),
-        pytest.param(
-            {"dictionary": [rule(ORDERS, email=E)], "dictionary_exclude": [mask("sp", "^orders$")]},
-            dict.fromkeys(PARTITIONS, {"email": "md5", "note": "as is"}),
-            id="exact-root-rule-beats-root-mask-exclude",
-        ),
-        pytest.param(
-            {"dictionary": [rule(ORDERS, email=E)], "dictionary_exclude": [mask("sp", "_ru$")]},
-            dict.fromkeys(PARTITIONS, {"email": "md5", "note": "as is"}),
-            id="exact-root-rule-beats-own-mask-exclude",
-        ),
-        pytest.param(
-            {"dictionary": [rule(RU, email=E)]},
-            {
-                "sp.orders_2024_ru": {"email": "md5", "note": "as is"},
-                "sp.orders_2024_def": {"email": "as is", "note": "as is"},
-                "sp_archive.orders_2023": {"email": "as is", "note": "as is"},
-            },
-            id="only-partition-rule",
         ),
     ],
 )

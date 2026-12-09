@@ -5,6 +5,7 @@
 | Operation Endpoints                                                                                   |
 |-------------------------------------------------------------------------------------------------------|
 | [Check DB connection](#check-db-connection)                                                           |
+| [Check dictionaries](#check-dictionaries)                                                             |
 | [Run create-dict (scan) operation](#run-create-dict-scan-operation)                                   |
 | [Display database fields with masking rules](#display-database-fields-with-masking-rules) |
 | [Display database schemas only for preview](#display-database-schemas-only-for-preview)               |
@@ -63,6 +64,58 @@ curl -X POST http://127.0.0.1:8000/api/stateless/check_db_connection \
 | `400`        | Bad Request           | [ErrorResponse](#errorresponse)             |
 | `500`        | Internal Server Error | [ErrorResponse](#errorresponse)             |
 | `422`        | Validation Error      | [HTTPValidationError](#httpvalidationerror) |
+
+---
+
+### Check dictionaries
+```http request
+POST /api/stateless/dict/check
+```
+
+#### Description
+Checks dictionaries without a database, the same way as [`pg_anon dict check`](operations/dict.md). Each dictionary
+is checked on its own, and its kind comes from its sections.
+
+#### 📦 Check dictionaries request body schema
+| Field         | Type                                             | Required | Description                          |
+|---------------|--------------------------------------------------|----------|--------------------------------------|
+| dict_contents | array of [DictionaryContent](#dictionarycontent) | Yes      | Dictionaries to check, at least one. |
+
+#### Example
+```shell
+curl -X POST http://127.0.0.1:8000/api/stateless/dict/check \
+-H "Content-Type: application/json" \
+-d '{
+  "dict_contents": [
+    {"name": "editor.py", "content": "{\"dictionary\": [{\"schema\": \"public\", \"table\": \"users\", \"feilds\": {\"email\": \"md5(email)\"}}]}"}
+  ]
+}'
+```
+
+Response `200`:
+```json
+{"status": "ok"}
+```
+
+Response `400`:
+```json
+{
+  "error_code": "INVALID_DICT_FILE",
+  "message": "Dictionaries have 1 error:\nERROR editor.py:1:56 dictionary[0].feilds: Unknown key \"feilds\". Allowed keys: \"schema\", \"table\", \"fields\", \"sql_condition\".",
+  "details": [
+    {"file": "editor.py", "path": ["dictionary", 0, "feilds"], "line": 1, "column": 56,
+     "error": "Unknown key \"feilds\". Allowed keys: \"schema\", \"table\", \"fields\", \"sql_condition\"."}
+  ]
+}
+```
+
+#### ✅ Responses
+| Status Code | Description                                     | Component                                   |
+|-------------|-------------------------------------------------|---------------------------------------------|
+| `200`       | No problems: `{"status": "ok"}`                 | -                                           |
+| `400`       | The dictionaries have problems                  | [ErrorResponse](#errorresponse)             |
+| `500`       | Internal Server Error                           | [ErrorResponse](#errorresponse)             |
+| `422`       | Validation Error, also an empty `dict_contents` | [HTTPValidationError](#httpvalidationerror) |
 
 ---
 
@@ -156,6 +209,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/scan \
 | ended                 | string                                   | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string                                   | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string                                   | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem)     | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON                                     | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 | sens_dict_content     | [dictionary content](#dictionarycontent) | No       | Resulting [Sensitive dictionary](dicts/sens-dict-schema.md). Returned only when the scan completes successfully. Used for dump operations or repeated scans.                                                                              |
 | no_sens_dict_content  | [dictionary content](#dictionarycontent) | No       | Resulting [Non-Sensitive dictionary](dicts/non-sens-dict-schema.md). Present only when the scan completes successfully **and** the original request specified `need_no_sens_dict = true`.                                                 |
@@ -474,6 +528,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/dump \
 | ended                 | string  | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string  | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string  | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem) | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON    | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 | size                  | integer | No       | Size of the dump in bytes.                                                                                                                                                                                                                |
 
@@ -583,6 +638,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/restore \
 | ended                 | string  | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string  | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string  | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem) | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON    | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 
 #### ✅ Responses
@@ -714,8 +770,8 @@ Webhooks use the same codes in the `error_code` field.
 | Code | When |
 |---|---|
 | `NO_DICT_FILES` | No sensitive dictionary file is given. |
-| `INVALID_META_DICT` | The meta-dictionary has values of wrong types. |
-| `INVALID_DICT_FILE` | A dictionary file cannot be read or has a wrong structure. |
+| `INVALID_META_DICT` | The meta-dictionary has a wrong structure: an unknown section or key, a value of a wrong type, a missing key, a broken regular expression, two different rules for the same target. Only the meta-dictionary. |
+| `INVALID_DICT_FILE` | A dictionary file is not found, cannot be read or is not a Python literal; the sensitive, non-sensitive or tables dictionary has a wrong structure. |
 | `TABLE_EXCLUDED` | `view-data`: the dictionary leaves out the table. |
 | `TABLE_NOT_FOUND` | `view-data`: the table does not exist. |
 | `INVALID_LIMIT` | `view-data`, `view-fields`: the limit is not greater than zero. |
@@ -751,7 +807,6 @@ Webhooks use the same codes in the `error_code` field.
 | `NO_TABLES_FOR_RESTORE` | Restore: the whitelist matches no table of the dump. |
 | `EXTENSION_ERROR` | Restore: an extension is not available or cannot be created. |
 | `ROW_COUNT_MISMATCH` | Restore: the number of loaded rows is not the same as in the dump. |
-| `VALIDATION_FAILED` | Restore: the check of restored tables against the `validate_tables` section failed. |
 | `NO_OBJECTS_FOR_SCAN` | Scan: there is no field to scan. The scan writes a warning and ends with success, so this code does not come as an error. |
 | `SCAN_FIELD_ERROR` | Scan: the scan of a field failed. |
 | `UNKNOWN_MODE` | The mode is unknown or not set. |
@@ -825,9 +880,10 @@ Webhooks use the same codes in the `error_code` field.
 | schema_name      | string       | Yes      | Schema name                                                             |
 | table_name       | string       | Yes      | Table name                                                              |
 | field_names      | array        | Yes      | Table field names. It needs for rendering table header                  |
-| total_rows_count | integer      | Yes      | Total rows count in table. It useful for pagination                     |
-| rows_before      | array        | Yes      | Source rows data "as is", without masking                               |
-| rows_after       | array        | Yes      | Masked rows, showing how the rules will work on the source data         |
+| total_rows_count | integer      | Yes      | Count of rows that the dump takes: `sql_condition` of the rule is applied, partitions in `dictionary_exclude` give no rows. Use it for pagination |
+| table_rows_count | integer      | Yes      | Count of all rows of the table. For a parent with `INHERITS` — only its own rows |
+| rows_before      | array        | Yes      | The rows of the page "as is", without masking. `rows_before[i]` and `rows_after[i]` are the same row |
+| rows_after       | array        | Yes      | The same rows masked, as the dump writes them                           |
 
 ## ViewFieldsResponse
 | Field     | Type                                    | Required | Description                                                          |
@@ -877,10 +933,28 @@ Webhooks use the same codes in the `error_code` field.
 | rule         | string  | No       | Matched masking rule if field is sensitive       |
 
 ## ErrorResponse
-| Field      | Type   | Required | Description                                        |
-|------------|--------|----------|----------------------------------------------------|
-| error_code | string | Yes      | Machine-readable error code for i18n mapping. See [Error codes](#error-codes). |
-| message    | string | Yes      | Human-readable error message.                      |
+All methods answer `400` and `500` in this format.
+
+Methods that take dictionaries check them before they connect to the database, and a wrong dictionary gives `400` or an
+error webhook. The problems come in `details` (`error_details` in a webhook), and the files are named by `name` from
+the request.
+
+| Field      | Type                                 | Required | Description |
+|------------|--------------------------------------|----------|-------------|
+| error_code | string                               | Yes      | Machine-readable error code for i18n mapping. See [Error codes](#error-codes). For a dictionary error — the code of the first problem: `INVALID_META_DICT` or `INVALID_DICT_FILE`. |
+| message    | string                               | Yes      | Human-readable error message. |
+| details    | array of [DictProblem](#dictproblem) | Yes      | Problems of the input dictionaries, the same list as `pg_anon dict check --json` prints. An empty list for other errors. |
+
+Build your own error text from `details`, not from `message`: the fields of `details` stay the same between versions.
+
+## DictProblem
+| Field  | Type                       | Required | Description                                                                                       |
+|--------|----------------------------|----------|---------------------------------------------------------------------------------------------------|
+| file   | string                     | Yes      | `name` of the dictionary from the request.                                                         |
+| path   | array of strings and integers, or null | Yes | Keys and numbers from the root of the dictionary. `[]` — the whole dictionary; `null` — a syntax error. |
+| line   | integer or null            | Yes      | Line of the problem in `content`, from 1. `null` only if the file cannot be read.                   |
+| column | integer or null            | Yes      | Column of the problem in characters, from 1. `null` only if the file cannot be read.                |
+| error  | string                     | Yes      | What is wrong.                                                                                     |
 
 ## HTTPValidationError
 | Field  | Type   | Required | Description    |

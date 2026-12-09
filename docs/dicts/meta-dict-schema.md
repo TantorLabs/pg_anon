@@ -21,9 +21,6 @@ The meta-dictionary allows you to:
   - select which PostgreSQL types should be scanned
   - specify masking functions per data type
 
-All dictionary parameters accept a list of files. pg_anon merges them into a single meta-dictionary
-before scanning, so a rule defined in any file applies to the whole run.
-
 To make it easier to navigate, each section of the meta-dictionary is described separately below, with purpose, schema, and example.
 
 [At the end](#general-meta-dict-schema), a complete combined schema is shown.
@@ -32,33 +29,42 @@ To make it easier to navigate, each section of the meta-dictionary is described 
 
 ## Scan priority
 
-| Priority | Meta-dictionary section                                                                                                                               | Required | Description                                                                    |
-|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------|----------|--------------------------------------------------------------------------------|
-| 1        | [skip_rules](#1-section-skip_rules) + [include_rules](#2-section-include_rules)                                                                       | No       | Narrow the set of fields to be scanned                                         |
-| 2        | Fields from [sensitive dictionary](sens-dict-schema.md) + [field](#3-section-field) + fields from [non-sensitive Dictionary](non-sens-dict-schema.md) | No       | Match by field names. Does not inspect data inside tables                      |
-| 3        | [sens_pg_types](#4-section-sens_pg_types)                                                                                                             | No       | Match by field type. Types not included in this section are ignored            |
-| 4        | [data_sql_condition](#5-section-data_sql_condition)                                                                                                   | No       | Narrow the dataset to be scanned for specific tables using SQL conditions      |
-| 5        | [data_func](#6-section-data_func)                                                                                                                     | No       | Match data by custom data-scanning functions                                   |
-| 6        | [data_const](#7-section-data_const)                                                                                                                   | No       | Match data by constant values                                                  |
-| 7        | [data_regex](#8-section-data_regex)                                                                                                                   | No       | Match data by regular expressions                                              |
-| 8        | [funcs](#9-section-funcs)                                                                                                                             | No       | Assign masking functions by field type, if the matched rule has no `anon_func` |
+The scan checks the sections in the order of this table. Inside one section the rules go from top to bottom, and with
+several files the rules of a later file go first. The first rule that matches is used, except in `skip_rules` and
+`include_rules`, where all matching rules work.
+
+| Priority | Meta-dictionary section                                                         | Required | Description                                                                                      |
+|----------|---------------------------------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------|
+| 1        | [skip_rules](#1-section-skip_rules) + [include_rules](#2-section-include_rules) | No       | Narrow the set of fields to be scanned. All matching rules work, the order does not matter       |
+| 2        | Fields from the [sensitive dictionary](sens-dict-schema.md)                     | No       | A field with a rule there is sensitive, its data is not read                                     |
+| 3        | [field](#3-section-field) `constants`                                           | No       | Match by the exact field name                                                                    |
+| 4        | [field](#3-section-field) `rules`                                               | No       | Match by the field name with a regular expression                                                |
+| 5        | Fields from the [non-sensitive dictionary](non-sens-dict-schema.md)             | No       | A field listed there is not sensitive, its data is not read                                      |
+| 6        | [sens_pg_types](#4-section-sens_pg_types)                                       | No       | Match by field type. Types not included in this section are ignored                              |
+| 7        | [data_sql_condition](#5-section-data_sql_condition)                             | No       | Narrow the rows to be read for specific tables using SQL conditions                              |
+| 8        | [data_func](#6-section-data_func) `scan_func_per_field`                         | No       | Match by a function called once for the whole field, before its data is read                     |
+| 9        | [data_func](#6-section-data_func) `scan_func`                                   | No       | Match by a function called for each value: rules for the field type, then rules for `anyelement` |
+| 10       | [data_const](#7-section-data_const) `constants`                                 | No       | Match by a whole value                                                                           |
+| 11       | [data_const](#7-section-data_const) `partial_constants`                         | No       | Match by a word or phrase in a value                                                             |
+| 12       | [data_regex](#8-section-data_regex)                                             | No       | Match data by regular expressions                                                                |
+| 13       | [funcs](#9-section-funcs)                                                       | No       | Assign masking functions by field type, if the matched rule has no `anon_func`                   |
 
 ![scan_workflow.png](../../images/scan_workflow.png)
 
 ---
 
-## Search rules: string or object
+## Rules of all sections
 
-In [field](#3-section-field), [data_const](#7-section-data_const) and [data_regex](#8-section-data_regex)
-each item of a rule list is a string or an object:
-
-| Item form                                   | Masking function of the found field               |
-|---------------------------------------------|---------------------------------------------------|
-| `"<rule>"`                                  | from [funcs](#9-section-funcs) by field type      |
-| `{"rule": "<rule>", "anon_func": "<func>"}` | `anon_func`; `%s` is replaced with the field name |
-
-1. In an object both keys are required, other keys are not allowed. `anon_func` must be a non-empty string
-2. If an item is not valid, or a rule list is not a list, the scan stops with the error `INVALID_META_DICT`
+> ⚠️ **Note**
+> - A mask (`schema_mask`, `table_mask`) is a regular expression. It matches any part of the name: `"tmp"` matches
+>   `tmp_1` and `old_tmp`. For the whole name, use `^` and `$`: `"^tmp$"`. One value `"*"` means all names.
+> - A rule of `skip_rules`, `include_rules` or `data_sql_condition` that matches a partitioned table also works for
+>   all its partitions, at any depth and in any schema. For example, if the partitioned table `sales.orders` has the
+>   partition `archive.orders_2023`, the rule `{"schema": "sales"}` works for this partition too.
+> - In [field](#3-section-field), [data_const](#7-section-data_const) and [data_regex](#8-section-data_regex) each
+>   item of a rule list is a search rule: a string `"<rule>"` or an object `{"rule": "<rule>", "anon_func": "<func>"}`.
+>   For a string, the masking function of the found field comes from [funcs](#9-section-funcs) by the field type.
+>   For an object, it is `anon_func`, and `%s` in it is replaced with the field name.
 
 ---
 
@@ -67,6 +73,9 @@ each item of a rule list is a string or an object:
 Defines what parts of the database should be excluded from scanning.
 You can skip entire schemas, specific tables, or individual fields.
 Useful for large schemas without sensitive data or for reducing processing time.
+
+> ⚠️ **Note**
+> `skip_rules` works only in the scan. The dump still takes the skipped schemas, tables and fields. To leave a schema out of the dump, use [`--exclude-schema-name`](../operations/dump.md#exclude-schemas).
 
 ### Schema
 ```python
@@ -85,24 +94,17 @@ Useful for large schemas without sensitive data or for reducing processing time.
 }
 ```
 ### Rule combinations
-1. `schema` or `schema_mask` — required
-   - You must specify one of `schema` or `schema_mask`
-   - This defines where the rule applies.
-2. `table` or `table_mask` — optional
-   - You may (but don’t have to) narrow the rule to specific tables.
+1. `table` or `table_mask` — optional
+   - You may narrow the rule to specific tables.
    - If `table` or `table_mask` is specified → rule applies only to those tables.
    - If both are omitted → the rule applies to the entire schema.
-3. `fields` — optional
+2. `fields` — optional
    - You may also specify particular fields to skip.
    - If fields is specified → only these fields are skipped.
    - If fields is omitted → the entire table is skipped.
    - And if no `table` is specified → the entire schema is skipped.
-4. Partitioned tables
-   - A rule that matches a partitioned table also skips all its partitions, at any depth and in any schema. For
-     example, if the partitioned table `sales.orders` has the partition `archive.orders_2023`, the rule
-     `{"schema": "sales"}` skips this partition too.
+3. Partitioned tables
    - `fields` of the rule skip the columns with the same names in the partitions.
-   - The scan logs the partitions that the rule skips only because of the partitioned table.
    - A rule for a parent with `INHERITS` skips only the parent. Its child tables are scanned.
 
 ### ⚙️ Using this section
@@ -112,47 +114,49 @@ Useful for large schemas without sensitive data or for reducing processing time.
 {
     "skip_rules": [
         {
-          "schema_mask": "^tmp.*"
+            "schema_mask": "^tmp"
         },
-      {
-        "schema": "ecommerce",
-        "table_mask": "^client_.*"
-      },
-      {
-        "schema": "public",
-        "fields": ["currency", "id", "employee_id"]
-      },
-      {
-        "schema": "ecommerce",
-        "table": "orders",
-        "fields": ["count"]
-      }
+        {
+            "schema": "ecommerce",
+            "table_mask": "^client_"
+        },
+        {
+            "schema": "public",
+            "fields": ["currency", "id", "employee_id"]
+        },
+        {
+            "schema": "ecommerce",
+            "table": "orders",
+            "fields": ["count"]
+        }
     ]
 }
 ```
 
 **🏛️ Example Tables Structure with following dictionary matches**
 
-| Schema     | Table     | Field                   | Is skipped |
-|------------|-----------|-------------------------|------------|
-| public     | employees | id                      | Yes        |
-| public     | employees | full_name               | No         |
-| public     | employees | email                   | No         |
-| public     | employees | password                | No         |
-| public     | employees | phone                   | No         |
-| public     | employees | hire_date               | No         |
-| public     | salaries  | employee_id             | Yes        |
-| public     | salaries  | monthly_salary          | No         |
-| public     | salaries  | currency                | Yes        |
-| ecommerce  | orders    | product_id              | No         |
-| ecommerce  | orders    | client_name             | Yes        |
-| ecommerce  | orders    | client_phone            | Yes        |
-| ecommerce  | orders    | client_delivery_address | Yes        |
-| ecommerce  | orders    | count                   | Yes        |
-| ecommerce  | orders    | created                 | No         |
-| ecommerce  | orders    | status                  | No         |
-| tmp_some_1 | tbl_1     | content                 | Yes        |
-| tmp_some_2 | tbl_2     | content                 | Yes        |
+| Schema     | Table        | Field                   | Is skipped |
+|------------|--------------|-------------------------|------------|
+| public     | employees    | id                      | Yes        |
+| public     | employees    | full_name               | No         |
+| public     | employees    | email                   | No         |
+| public     | employees    | password                | No         |
+| public     | employees    | phone                   | No         |
+| public     | employees    | hire_date               | No         |
+| public     | salaries     | employee_id             | Yes        |
+| public     | salaries     | monthly_salary          | No         |
+| public     | salaries     | currency                | Yes        |
+| ecommerce  | orders       | product_id              | No         |
+| ecommerce  | orders       | client_name             | No         |
+| ecommerce  | orders       | client_phone            | No         |
+| ecommerce  | orders       | client_delivery_address | No         |
+| ecommerce  | orders       | count                   | Yes        |
+| ecommerce  | orders       | created                 | No         |
+| ecommerce  | orders       | status                  | No         |
+| ecommerce  | client_cards | number                  | Yes        |
+| ecommerce  | client_cards | holder                  | Yes        |
+| tmp_some_1 | tbl_1        | content                 | Yes        |
+| tmp_some_2 | tbl_2        | content                 | Yes        |
 
 ---
 
@@ -182,25 +186,20 @@ Useful when:
 }
 ```
 ### Rule combinations
-1. `schema` or `schema_mask` — required
-   - You must specify one of `schema` or `schema_mask`
-   - This defines where the rule applies.
-2. `table` or `table_mask` — optional
-   - You may (but don’t have to) narrow the rule to specific tables.
+1. `table` or `table_mask` — optional
+   - You may narrow the rule to specific tables.
    - If `table` or `table_mask` is specified → rule applies only to those tables.
    - If both are omitted → the rule applies to the entire schema.
-3. `fields` — optional
-   - You may also specify particular fields to skip.
-   - If fields is specified → only these fields are skipped.
-   - If fields is omitted → the entire table is skipped.
-   - And if no `table` is specified → the entire schema is skipped.
-4. Partitioned tables
-   - A rule that matches a partitioned table also includes all its partitions, at any depth and in any schema. For
-     example, if the partitioned table `sales.orders` has the partition `archive.orders_2023`, the rule
-     `{"schema": "sales"}` includes this partition too.
+2. `fields` — optional
+   - You may also specify particular fields to scan.
+   - If fields is specified → only these fields are scanned.
+   - If fields is omitted → the entire table is scanned.
+   - And if no `table` is specified → the entire schema is scanned.
+   - Fields that no rule of `include_rules` matches are not scanned.
+3. Partitioned tables
    - `fields` of the rule include the columns with the same names in the partitions.
    - A rule for a parent with `INHERITS` includes only the parent. Its child tables are not included by this rule.
-5. If a field matches both `skip_rules` and `include_rules`, it is skipped.
+4. If a field matches both `skip_rules` and `include_rules`, it is skipped.
 
 ### ⚙️ Using this section
 
@@ -209,47 +208,49 @@ Useful when:
 {
     "include_rules": [
         {
-          "schema_mask": "^tmp.*"
+            "schema_mask": "^tmp"
         },
-      {
-        "schema": "ecommerce",
-        "table_mask": "^client_.*"
-      },
-      {
-        "schema": "public",
-        "fields": ["currency", "id", "employee_id"]
-      },
-      {
-        "schema": "ecommerce",
-        "table": "orders",
-        "fields": ["count"]
-      }
+        {
+            "schema": "ecommerce",
+            "table_mask": "^client_"
+        },
+        {
+            "schema": "public",
+            "fields": ["currency", "id", "employee_id"]
+        },
+        {
+            "schema": "ecommerce",
+            "table": "orders",
+            "fields": ["count"]
+        }
     ]
 }
 ```
 
 **🏛️ Example Tables Structure with following dictionary matches**
 
-| Schema     | Table     | Field                   | Is skipped |
-|------------|-----------|-------------------------|------------|
-| public     | employees | id                      | No         |
-| public     | employees | full_name               | Yes        |
-| public     | employees | email                   | Yes        |
-| public     | employees | password                | Yes        |
-| public     | employees | phone                   | Yes        |
-| public     | employees | hire_date               | Yes        |
-| public     | salaries  | employee_id             | No         |
-| public     | salaries  | monthly_salary          | Yes        |
-| public     | salaries  | currency                | No         |
-| ecommerce  | orders    | product_id              | Yes        |
-| ecommerce  | orders    | client_name             | No         |
-| ecommerce  | orders    | client_phone            | No         |
-| ecommerce  | orders    | client_delivery_address | No         |
-| ecommerce  | orders    | count                   | No         |
-| ecommerce  | orders    | created                 | Yes        |
-| ecommerce  | orders    | status                  | Yes        |
-| tmp_some_1 | tbl_1     | content                 | No         |
-| tmp_some_2 | tbl_2     | content                 | No         |
+| Schema     | Table        | Field                   | Is scanned |
+|------------|--------------|-------------------------|------------|
+| public     | employees    | id                      | Yes        |
+| public     | employees    | full_name               | No         |
+| public     | employees    | email                   | No         |
+| public     | employees    | password                | No         |
+| public     | employees    | phone                   | No         |
+| public     | employees    | hire_date               | No         |
+| public     | salaries     | employee_id             | Yes        |
+| public     | salaries     | monthly_salary          | No         |
+| public     | salaries     | currency                | Yes        |
+| ecommerce  | orders       | product_id              | No         |
+| ecommerce  | orders       | client_name             | No         |
+| ecommerce  | orders       | client_phone            | No         |
+| ecommerce  | orders       | client_delivery_address | No         |
+| ecommerce  | orders       | count                   | Yes        |
+| ecommerce  | orders       | created                 | No         |
+| ecommerce  | orders       | status                  | No         |
+| ecommerce  | client_cards | number                  | Yes        |
+| ecommerce  | client_cards | holder                  | Yes        |
+| tmp_some_1 | tbl_1        | content                 | Yes        |
+| tmp_some_2 | tbl_2        | content                 | Yes        |
 
 ---
 
@@ -279,7 +280,7 @@ Useful when already known fields contains sensitive data (e.g., email, password)
 | `rules`      | List of regular expressions. Field names matching these expressions are always considered sensitive. |
 | `constants`  | Exact field names to be treated as sensitive.                                                |
 
-Items of `rules` and `constants` are [search rules](#search-rules-string-or-object): `rule` is a regular expression in `rules` and an exact field name in `constants`.
+Items of `rules` and `constants` are [search rules](#rules-of-all-sections): `rule` is a regular expression in `rules` and an exact field name in `constants`.
 
 ### ⚙️ Using this section
 
@@ -368,6 +369,9 @@ Defaults apply only when **no** meta-dictionary file defines this section; other
 ### Purpose
 Specify custom SQL WHERE conditions to sample the data instead of scanning the whole table.
 
+> ⚠️ **Note**
+> `data_sql_condition` selects rows for the scan only. The `sql_condition` of the [sensitive dictionary](sens-dict-schema.md) selects rows for the dump. They do not know about each other.
+
 ### Schema
 ```python
 {
@@ -386,23 +390,17 @@ Specify custom SQL WHERE conditions to sample the data instead of scanning the w
 }
 ```
 ### Rule combinations
-1. `schema` or `schema_mask` — required
-   - You must specify one of `schema` or `schema_mask`
-2. `table` or `table_mask` — required
-   - You must specify one of `table` or `table_mask`; a rule without either never matches.
+1. `table` or `table_mask` — the tables of the condition
    - To apply the condition to every table in the schema, use `"table_mask": "*"`.
-3. `sql_condition` — required
-   - Must specify SQL condition for `WHERE` section
+2. `sql_condition` — the SQL condition for the `WHERE` section
    - Keyword `WHERE` into `sql_condition` is not required
-4. Partitioned tables
-   - A condition that matches a partitioned table also works for all its partitions, at any depth and in any schema.
-     For example, if the partitioned table `sales.orders` has the partition `archive.orders_2023`, the condition for
-     `sales.orders` is used for this partition too.
+3. Partitioned tables
    - A table gets only one condition. The scan takes the first one in this order: the exact name of the table, the
      exact names of the partitioned tables above it (the closest first), a mask for the table, masks for the tables
-     above it. To read a partition without the condition of its partitioned table, give the partition its own
-     condition by its exact name, for example `"sql_condition": "true"`.
-   - The scan logs the partitions that take the condition of a partitioned table.
+     above it. If several rules of one step match the table, the first of them is used: rules of a later file go
+     before rules of an earlier file, and inside one file the rules go from top to bottom. To read a partition without
+     the condition of its partitioned table, give the partition its own condition by its exact name, for example
+     `"sql_condition": "true"`.
    - A condition for a parent with `INHERITS` works only for the parent. Its child tables are read without it.
 
 ### ⚙️ Using this section
@@ -457,16 +455,12 @@ Using custom SQL functions to detect sensitive fields and apply the appropriate 
 | `scan_func_per_field` | SQL function called once for the whole field. Must return Boolean.                                                                                  |
 | `scan_func`           | SQL function called for each field value. Must return Boolean.                                                                                      |
 | `anon_func`           | Masking rule for the field. **May contain the `%s` placeholder**, which is replaced with the field name; without it the rule is used as is. |
-| `n_count`             | The field is considered sensitive if the scan function returned `True` at least `n` times for field values. Uses only for `scan_func`. (default: 1) |
-
-### Rule combinations
-1. `scan_func` or `scan_func_per_field` — required
-   - You must specify one of `scan_func` or `scan_func_per_field`
-   - This defines where the rule applies.
+| `n_count`             | The field is considered sensitive if the scan function returned `True` at least `n` times for field values. Only with `scan_func`. (default: 1)       |
 
 ### Order of checks
-1. Rules with `scan_func_per_field` go first, wherever they are in the list. Each such function is called once for
-   the field, before the scan reads the data of the field, in both scan modes.
+1. Rules with `scan_func_per_field` go first, wherever they are in the list: rules for the field type, then rules for
+   `anyelement`. Each such function is called once for the field, before the scan reads the data of the field, in
+   both scan modes.
    - If the function returns `true`, the scan does not read the data of this field.
    - The function does not get `data_sql_condition` and `--scan-partial-rows`. If it reads data by itself, it reads
      the table as it is.
@@ -596,7 +590,7 @@ Detect sensitive fields by matching full or partial constants.
 > 
 > Must be specified one of `constants` or `partial_constants` 
 
-Items of `constants` and `partial_constants` are [search rules](#search-rules-string-or-object): `rule` is a full field value in `constants` and a substring in `partial_constants`.
+Items of `constants` and `partial_constants` are [search rules](#rules-of-all-sections): `rule` is a full field value in `constants` and a substring in `partial_constants`.
 
 ### ⚙️ Using this section
 
@@ -652,7 +646,7 @@ Detect sensitive data by scanning field values using regular expressions.
     }
 }
 ```
-Items of `rules` are [search rules](#search-rules-string-or-object): `rule` is a regular expression.
+Items of `rules` are [search rules](#rules-of-all-sections): `rule` is a regular expression.
 
 
 ### ⚙️ Using this section
@@ -662,8 +656,8 @@ Items of `rules` are [search rules](#search-rules-string-or-object): `rule` is a
 {
     "data_regex": {
         "rules": [
-            """[A-Za-z0-9]+([._-][A-Za-z0-9]+)*@[A-Za-z0-9-]+(\.[A-Za-z]{2,})+""",  # email
-            {"rule": "^(7?\d{10})$", "anon_func": "anon_funcs.partial(\"%s\",1,'******',2)"},  # phone 7XXXXXXXXXX
+            r"""[A-Za-z0-9]+([._-][A-Za-z0-9]+)*@[A-Za-z0-9-]+(\.[A-Za-z]{2,})+""",  # email
+            {"rule": r"^(7?\d{10})$", "anon_func": "anon_funcs.partial(\"%s\",1,'******',2)"},  # phone 7XXXXXXXXXX
         ]
     }
 }

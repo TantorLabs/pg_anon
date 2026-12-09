@@ -3,7 +3,6 @@ import gzip
 import json
 import re
 import shlex
-import shutil
 import subprocess
 from collections import defaultdict
 from copy import copy
@@ -67,7 +66,6 @@ from pg_anon.common.utils import (
     only_partition_ancestors,
     parse_version,
     resolve_schemas,
-    save_dicts_info_file,
     table_matches_rules,
     warn_rules_without_tables,
 )
@@ -1606,22 +1604,6 @@ class RestoreMode:
             [f"{schema}.{table}" for schema, table in broken],
         )
 
-    def _save_input_dicts_to_run_dir(self) -> None:
-        if not self.context.options.save_dicts:
-            return
-
-        input_dicts_dir = Path(self.context.options.run_dir) / "input"
-        input_dicts_dir.mkdir(parents=True, exist_ok=True)
-
-        input_dict_files = []
-        if self.context.options.partial_tables_dict_files:
-            input_dict_files.extend(self.context.options.partial_tables_dict_files)
-        if self.context.options.partial_tables_exclude_dict_files:
-            input_dict_files.extend(self.context.options.partial_tables_exclude_dict_files)
-
-        for dict_file in input_dict_files:
-            shutil.copy2(dict_file, input_dicts_dir / Path(dict_file).name)
-
     async def run_analyze(self) -> None:
         """Run ANALYZE on restored tables to update statistics."""
         if (
@@ -1662,56 +1644,6 @@ class RestoreMode:
             await pool.close()
 
         self.context.logger.info("<------------- Finished analyze")
-
-    @staticmethod
-    async def validate_restore(context: Context) -> None:
-        """Validate the restored data against the source database."""
-        context.logger.info("-------------> Started validate_restore")
-
-        context.read_prepared_dict()
-
-        if "validate_tables" in context.prepared_dictionary_obj:
-            connection = await create_connection(context.connection_params, server_settings=context.server_settings)
-            db_objs = await connection.fetch(
-                f"""
-                select n.nspname, c.relname --, c.reltuples
-                from pg_class c
-                join pg_namespace n on c.relnamespace = n.oid
-                where
-                    c.relkind = 'r' and
-                    {schemas_filter("n.nspname")} and
-                    c.reltuples > 0
-            """
-            )
-            await connection.close()
-            tables_in_target_db = [item[0] + "." + item[1] for item in db_objs]
-
-            tables_in_dict = [
-                d["schema"] + "." + d["table"] for d in context.prepared_dictionary_obj["validate_tables"]
-            ]
-
-            diff_l = list(set(tables_in_target_db) - set(tables_in_dict))
-            diff_r = list(set(tables_in_dict) - set(tables_in_target_db))
-
-            if len(diff_r) > 0:
-                msg = f"validate_tables: in target DB not found tables:\n{json.dumps(diff_r, indent=4)}"
-                context.logger.error(msg)
-                raise PgAnonError(ErrorCode.VALIDATION_FAILED, msg)
-
-            if len(diff_l) > 0:
-                msg = (
-                    "validate_tables: non-empty tables were found in target database that"
-                    f" are not described in the dictionary:\n{json.dumps(diff_l, indent=4)}"
-                )
-                context.logger.error(msg)
-                raise PgAnonError(ErrorCode.VALIDATION_FAILED, msg)
-        else:
-            msg = "Section validate_tables is not found in dictionary!"
-            context.logger.error(msg)
-            raise PgAnonError(ErrorCode.VALIDATION_FAILED, msg)
-
-        context.logger.info("<------------- Finished validate_restore")
-        return
 
     def _check_dump_version(self) -> None:
         """Stop when a file of the dump needs a newer pg_anon than this one."""
@@ -1784,13 +1716,14 @@ class RestoreMode:
         connection = None
 
         try:
-            self._save_input_dicts_to_run_dir()
+            self.context.read_dicts()
+            if self.context.options.partial_tables_dict_files and not self.context.included_tables_rules:
+                self.context.logger.warning("The list of tables to include is empty: all tables are restored.")
             self._check_dump_version()
             self._check_utils_version_for_dump()
             self._check_archive_matches_structure()
 
             # the lists are checked against the dump before --drop-db changes the target
-            self.context.read_partial_tables_dicts()
             await self._prepare_tables_lists()
             self._resolve_schemas()
             self._prepare_excluded_tables()
@@ -1832,6 +1765,3 @@ class RestoreMode:
         finally:
             if connection:
                 await connection.close()
-
-            if self.context.options.save_dicts:
-                save_dicts_info_file(self.context.options)

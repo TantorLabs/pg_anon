@@ -1,5 +1,5 @@
 # Restore
-> [🏠 Home](../../README.md#-operations) | [💾 Dump](dump.md) | [🛠️ Debugging](../debugging.md) | [🛡️ Security](../security.md) | [📑 Tables dictionary](../dicts/tables-dictionary.md) 
+> [🏠 Home](../../README.md#-operations) | [💾 Dump](dump.md) | [📖 Dict Check](dict.md) | [🛠️ Debugging](../debugging.md) | [🛡️ Security](../security.md) | [📑 Tables dictionary](../dicts/tables-dictionary.md) 
 
 ## Overview
 
@@ -10,6 +10,8 @@ This mode restores a masked backup created using pg_anon in the [dump mode](dump
 > Only backups created with `pg_anon` can be restored. Backups created with `pg_dump` **cannot** be restored.
 
 Extensions are created before the structure — see [Extensions](../how-it-works.md#extensions).
+
+The restore checks its dictionaries before it connects to the database. To check them without a database, use [`pg_anon dict check`](dict.md).
 
 ---
 
@@ -96,6 +98,8 @@ Partial restores use a tables dictionary containing a list of tables.
 This dictionary can act as either a whitelist (only listed tables are restored) or a blacklist (listed tables are excluded).
 See [tables dictionary](../dicts/tables-dictionary.md).
 
+- An empty whitelist (`{"tables": []}`) restores all tables and writes the warning
+  `The list of tables to include is empty: all tables are restored.`
 - Partitions follow their partitioned table. For tables with `INHERITS`, the whitelist and the blacklist work in
   different ways. See [Parent and child tables](../dicts/tables-dictionary.md#parent-and-child-tables).
 - Objects that depend on a left-out table are not restored: for example, views, foreign keys of other tables and
@@ -128,7 +132,6 @@ pg_anon restore \
     --input-dir=partial_dump_black_list \
     --partial-tables-exclude-dict-file=exclude_tables.py
 ```
-
 
 #### Restore only specified tables with excluding some of them (whitelist + blacklist)
 ```commandline
@@ -231,7 +234,6 @@ If the rows do not match, `ALTER TABLE` fails and shows the first row that does 
 | `--internal-operation-id`       | No       | Pre-generated operation ID. If not set, a random UUID is generated.                              |
 | `--version`                     | No       | Show the version number and exit.                                                                |
 
-
 ### Database configuration options:
 
 | Option                | Required | Description                                                         |
@@ -246,14 +248,13 @@ If the rows do not match, `ALTER TABLE` fails and shows the first row that does 
 | `--db-ssl-cert-file`  | No       | Path to the client SSL certificate file.                            |
 | `--db-ssl-ca-file`    | No       | Path to the CA certificate used to verify the server’s certificate. |
 
-
 ### Restore mode options:
 
 | Option                               | Required | Description                                                                                                                                                                                                                                          |
 |--------------------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--input-dir`                        | Yes      | Path to the directory containing dump files created in dump mode.                                                                                                                                                                                    |
-| `--partial-tables-dict-file`         | No       | Input file or file list contains [tables dictionary](../dicts/tables-dictionary.md) for include specific tables in the dump. All tables **not listed** in these files will be excluded. These files must be prepared manually (acts as a whitelist). |
-| `--partial-tables-exclude-dict-file` | No       | Input file or file list contains [tables dictionary](../dicts/tables-dictionary.md) for exclude specific tables from the dump. All tables **listed** in these files will be excluded. These files must be prepared manually (acts as a blacklist).   |
+| `--partial-tables-dict-file`         | No       | Input file or comma-separated file list contains [tables dictionary](../dicts/tables-dictionary.md) to restore only the listed tables. All tables **not listed** in these files will be excluded. These files must be prepared manually (acts as a whitelist). With several files, the order of files does not matter: the tables of all files count. |
+| `--partial-tables-exclude-dict-file` | No       | Input file or comma-separated file list contains [tables dictionary](../dicts/tables-dictionary.md) to exclude the listed tables from the restore. All tables **listed** in these files will be excluded. These files must be prepared manually (acts as a blacklist). With several files, the order of files does not matter: the tables of all files count. |
 | `--schema-name`                      | No       | One schema name or a comma-separated list to keep in the restore. Other schemas are left out. See [Exclude schemas](#exclude-schemas). |
 | `--schema-mask`                      | No       | One regular expression or a comma-separated list to select the schemas to keep in the restore. See [Exclude schemas](#exclude-schemas). |
 | `--exclude-schema-name`              | No       | One schema name or a comma-separated list to leave out of the restore. See [Exclude schemas](#exclude-schemas). |

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from .conftest import input_dict, output_dict
 from pg_anon import PgAnonApp
 from pg_anon.cli import build_run_options
@@ -19,6 +21,7 @@ def _options(
     scan_mode="full",
     db_connections=None,
     prepared_sens=None,
+    prepared_no_sens=None,
 ):
     args = [
         "create-dict",
@@ -39,6 +42,8 @@ def _options(
         args.append(f"--output-no-sens-dict-file={no_sens_out}")
     if prepared_sens is not None:
         args.append(f"--prepared-sens-dict-file={prepared_sens}")
+    if prepared_no_sens is not None:
+        args.append(f"--prepared-no-sens-dict-file={','.join(prepared_no_sens)}")
     return build_run_options(args)
 
 
@@ -394,25 +399,33 @@ async def test_rule_objects_set_function_in_every_search_section(source_db, db_p
     assert "'partial_const'" in _funcs_of(sens_out, "hr", "salary_history")["reason"], "data_const.partial_constants"
 
 
-async def test_rule_higher_in_the_list_wins_when_column_matches_several_regexes(source_db, db_params):
-    sens_out = output_dict("first_regex_wins.json")
-    res = await PgAnonApp(
-        _options(db_params, source_db, meta_dicts=[input_dict("meta_first_regex_wins.py")], sens_out=sens_out)
-    ).run()
+@pytest.mark.parametrize(
+    ("meta_file", "field", "expected_salt"),
+    [
+        pytest.param("meta_first_regex_wins.py", "phone", "regex_first", id="data_regex"),
+        pytest.param("meta_first_field_rule_wins.py", "email", "rule_first", id="field_rules"),
+    ],
+)
+async def test_rule_higher_in_the_list_wins_when_column_matches_several_regexes(
+    source_db, db_params, meta_file, field, expected_salt
+):
+    sens_out = output_dict(f"first_regex_wins_{field}.json")
+    res = await PgAnonApp(_options(db_params, source_db, meta_dicts=[input_dict(meta_file)], sens_out=sens_out)).run()
     assert res.result_code == ResultCode.DONE
 
-    assert "'regex_first'" in _funcs_of(sens_out, "hr", "employee")["phone"]
+    function = _funcs_of(sens_out, "hr", "employee")[field]
+    assert f"'{expected_salt}'" in function
 
 
-async def test_same_rule_in_two_files_uses_the_first_one(source_db, db_params):
+async def test_same_rule_in_two_files_uses_the_later_one(source_db, db_params):
     sens_out = output_dict("same_rule_two_files.json")
     meta_dicts = [input_dict("meta_same_rule_first_file.py"), input_dict("meta_same_rule_second_file.py")]
     res = await PgAnonApp(_options(db_params, source_db, meta_dicts=meta_dicts, sens_out=sens_out)).run()
     assert res.result_code == ResultCode.DONE
 
     email = _funcs_of(sens_out, "hr", "employee")["email"]
-    assert "'type_salt'" in email, "the string rule from the first file wins, so the function is chosen by type"
-    assert "'second_file'" not in email
+    assert "'second_file'" in email, "the rule of the later file replaces the same rule of the earlier file"
+    assert "'type_salt'" not in email
 
 
 async def test_prepared_sens_dict_goes_before_anon_func_of_rule(source_db, db_params, tmp_path):
@@ -452,3 +465,146 @@ async def test_function_of_data_func_goes_before_anon_func_of_data_const(source_
     email = _funcs_of(sens_out, "hr", "employee")["email"]
     assert "'data_func'" in email
     assert "'partial_const'" not in email
+
+
+async def test_data_func_of_field_type_goes_before_anyelement_of_later_file(source_db, db_params, tmp_path):
+    def meta(field_type: str, salt: str) -> dict:
+        rule = {
+            "scan_func": "anon_ext.is_email_value",
+            "anon_func": f"anon_funcs.digest(\"%s\"::text, '{salt}', 'md5')",
+        }
+        return {
+            "include_rules": [{"schema": "hr", "table": "employee", "fields": ["email"]}],
+            "data_func": {field_type: [rule]},
+            "sens_pg_types": ["citext"],
+        }
+
+    earlier = tmp_path / "meta_type.py"
+    earlier.write_text(repr(meta("citext", "type_rule")))
+    later = tmp_path / "meta_anyelement.py"
+    later.write_text(repr(meta("anyelement", "anyelement_rule")))
+    sens_out = output_dict("data_func_type_before_anyelement.json")
+    res = await PgAnonApp(
+        _options(db_params, source_db, meta_dicts=[str(earlier), str(later)], sens_out=sens_out)
+    ).run()
+    assert res.result_code == ResultCode.DONE
+
+    email = _funcs_of(sens_out, "hr", "employee")["email"]
+    assert "'type_rule'" in email, "rules of the field type go before anyelement, whatever file they come from"
+
+
+SCAN_FUNCS_SQL = """
+CREATE OR REPLACE FUNCTION anon_ext.matches_first_name_and_phone(value TEXT, s TEXT, t TEXT, f TEXT)
+RETURNS boolean AS $$ SELECT f IN ('first_name', 'phone') $$ LANGUAGE sql;
+
+CREATE OR REPLACE FUNCTION anon_ext.matches_last_name_and_phone(value TEXT, s TEXT, t TEXT, f TEXT)
+RETURNS boolean AS $$ SELECT f IN ('last_name', 'phone') $$ LANGUAGE sql;
+
+CREATE OR REPLACE FUNCTION anon_ext.matches_name_columns(value TEXT, s TEXT, t TEXT, f TEXT)
+RETURNS boolean AS $$ SELECT f IN ('first_name', 'last_name') $$ LANGUAGE sql;
+
+CREATE OR REPLACE FUNCTION anon_ext.matches_two_first_names_or_many_last_names(value TEXT, s TEXT, t TEXT, f TEXT)
+RETURNS boolean AS $$
+    SELECT (f = 'first_name' AND value IN ('Ivan', 'Olga')) OR (f = 'last_name' AND value LIKE 'Petrov%')
+$$ LANGUAGE sql;
+"""
+SCAN_FUNC_NAMES = (
+    "matches_first_name_and_phone",
+    "matches_last_name_and_phone",
+    "matches_name_columns",
+    "matches_two_first_names_or_many_last_names",
+)
+
+
+@pytest.fixture
+async def scan_funcs(source_db, fixtures):
+    """Create the scan functions of these tests in the shared database and drop them after the test."""
+    await fixtures.db.execute(source_db, SCAN_FUNCS_SQL)
+    yield
+    drops = [f"DROP FUNCTION anon_ext.{name}(TEXT, TEXT, TEXT, TEXT);" for name in SCAN_FUNC_NAMES]
+    await fixtures.db.execute(source_db, "\n".join(drops))
+
+
+def _data_func_meta(rules: list[dict]) -> dict:
+    """Meta dictionary that scans three text fields of hr.employee with the given data_func rules."""
+    return {
+        "include_rules": [{"schema": "hr", "table": "employee", "fields": ["first_name", "last_name", "phone"]}],
+        "data_func": {"varchar": [{**rule, "anon_func": _anon_func(rule["anon_func"])} for rule in rules]},
+        "sens_pg_types": ["varchar"],
+    }
+
+
+def _anon_func(salt: str) -> str:
+    return f"anon_funcs.digest(\"%s\"::text, '{salt}', 'md5')"
+
+
+def _salt_of(anon_func: str) -> str | None:
+    return next((salt for salt in ("A1", "A2", "B") if f"'{salt}'" in anon_func), None)
+
+
+def _rule(scan_func: str, salt: str, **extra: int) -> dict:
+    return {"scan_func": f"anon_ext.{scan_func}", "anon_func": salt, **extra}
+
+
+@pytest.mark.parametrize(
+    ("first_file", "second_file", "expected"),
+    [
+        pytest.param(
+            [_rule("matches_first_name_and_phone", "A1")],
+            [_rule("matches_last_name_and_phone", "A2")],
+            {"first_name": "A1", "last_name": "A2", "phone": "A2"},
+            id="rules_of_both_files_stay_and_later_file_goes_first",
+        ),
+        pytest.param(
+            [_rule("matches_two_first_names_or_many_last_names", "A1", n_count=1)],
+            [_rule("matches_two_first_names_or_many_last_names", "A2", n_count=3)],
+            {"first_name": None, "last_name": "A2", "phone": None},
+            id="rule_of_earlier_file_with_same_scan_function_is_dropped_entirely",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("scan_funcs")
+async def test_data_func_rules_of_several_files_decide_function_of_scanned_field(
+    source_db, db_params, tmp_path, first_file, second_file, expected
+):
+    earlier = tmp_path / "meta_earlier.py"
+    earlier.write_text(repr(_data_func_meta(first_file)))
+    later = tmp_path / "meta_later.py"
+    later.write_text(repr(_data_func_meta(second_file)))
+    sens_out = output_dict("data_func_rules_of_several_files.json")
+    res = await PgAnonApp(
+        _options(db_params, source_db, meta_dicts=[str(earlier), str(later)], sens_out=sens_out)
+    ).run()
+    assert res.result_code == ResultCode.DONE
+
+    funcs = _funcs_of(sens_out, "hr", "employee")
+    found = {field: _salt_of(funcs.get(field, "")) for field in expected}
+    assert found == expected
+
+
+@pytest.mark.usefixtures("scan_funcs")
+async def test_fields_of_no_sens_dictionaries_of_two_files_are_not_found(source_db, db_params, tmp_path):
+    meta = tmp_path / "meta.py"
+    found_by_data = [_rule("matches_first_name_and_phone", "A1"), _rule("matches_last_name_and_phone", "A2")]
+    meta.write_text(repr(_data_func_meta(found_by_data)))
+    first_no_sens = tmp_path / "no_sens_a.py"
+    first_no_sens.write_text(
+        repr({"no_sens_dictionary": [{"schema": "hr", "table": "employee", "fields": ["first_name"]}]})
+    )
+    second_no_sens = tmp_path / "no_sens_b.py"
+    second_no_sens.write_text(
+        repr({"no_sens_dictionary": [{"schema": "hr", "table": "employee", "fields": ["last_name"]}]})
+    )
+    sens_out = output_dict("no_sens_of_two_files.json")
+    res = await PgAnonApp(
+        _options(
+            db_params,
+            source_db,
+            meta_dicts=[str(meta)],
+            sens_out=sens_out,
+            prepared_no_sens=[str(first_no_sens), str(second_no_sens)],
+        )
+    ).run()
+    assert res.result_code == ResultCode.DONE
+
+    assert list(_funcs_of(sens_out, "hr", "employee")) == ["phone"]

@@ -5,7 +5,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import uuid
 from datetime import datetime
@@ -40,6 +39,7 @@ from pg_anon.common.db_utils import (
     get_partition_ancestors_map,
     get_schemas,
     get_table_ancestors_map,
+    get_tables_columns,
     get_user_routines_and_triggers_count,
     get_visible_user_mappings,
 )
@@ -65,10 +65,10 @@ from pg_anon.common.utils import (
     only_partition_ancestors,
     resolve_schemas,
     resolve_table_rule,
-    save_dicts_info_file,
     warn_rules_without_tables,
 )
 from pg_anon.context import Context
+from pg_anon.dicts.sens_warnings import find_rule_warnings
 from pg_anon.version import __version__, DUMP_MIN_PG_ANON_VERSION
 
 POINTER_SIZE = 8  # bytes per argv/envp pointer on 64-bit systems
@@ -540,8 +540,8 @@ class DumpMode:
         for table_schema, table_name in self.context.tables:
             table_rule, excluded = resolve_table_rule(
                 (table_schema, table_name),
-                self.context.prepared_dictionary_obj["dictionary"],
-                self.context.prepared_dictionary_obj.get("dictionary_exclude"),
+                self.context.sens_dict.rules,
+                self.context.sens_dict.excludes,
                 self._partition_ancestors_map,
             )
 
@@ -808,6 +808,19 @@ class DumpMode:
             warn_rules_without_tables(self.context.excluded_tables_rules, all_tables, "Exclude list", "the database")
             warn_rules_without_tables(self.context.included_tables_rules, all_tables, "Include list", "the database")
 
+    async def _warn_useless_rules(self, connection: Connection) -> None:
+        """Warn about rules of the sensitive dictionary that do nothing in the database."""
+        if not self._need_dump_data:
+            return
+        tables_columns = await get_tables_columns(connection)
+        partition_ancestors = await get_partition_ancestors_map(connection, list(tables_columns))
+        for warning in find_rule_warnings(
+            self.context.sens_dict,
+            tables_columns,
+            partition_ancestors,
+        ):
+            self.context.logger.warning(warning)
+
     async def _prepare_exclusions(self, connection: Connection) -> None:
         """Find the tables to exclude and what depends on them; stop when a kept table depends on them."""
         if self._skip_pre_data_dump and self._skip_post_data_dump:
@@ -957,29 +970,15 @@ class DumpMode:
                 name for name, trigger in self.metadata.event_triggers.items() if trigger["is_excluded"]
             ]
 
-    def _save_input_dicts_to_run_dir(self) -> None:
-        if not self.context.options.save_dicts:
-            return
-
-        input_dicts_dir = Path(self.context.options.run_dir) / "input"
-        input_dicts_dir.mkdir(parents=True, exist_ok=True)
-
-        input_dict_files: list[str] = list(self.context.options.prepared_sens_dict_files or [])
-        if self.context.options.partial_tables_dict_files:
-            input_dict_files.extend(self.context.options.partial_tables_dict_files)
-        if self.context.options.partial_tables_exclude_dict_files:
-            input_dict_files.extend(self.context.options.partial_tables_exclude_dict_files)
-
-        for dict_file in input_dict_files:
-            shutil.copy2(dict_file, input_dicts_dir / Path(dict_file).name)
-
     async def run(self) -> None:
         """Run the dump mode to export anonymized database data."""
         self.context.logger.info("-------------> Started dump")
         connection = None
 
         try:
-            self._save_input_dicts_to_run_dir()
+            self.context.read_dicts()
+            if self.context.options.partial_tables_dict_files and not self.context.included_tables_rules:
+                self.context.logger.warning("The list of tables to include is empty: all tables are dumped.")
 
             connection = await create_connection(
                 self.context.connection_params, server_settings=self.context.server_settings
@@ -991,12 +990,11 @@ class DumpMode:
 
             await self._check_fdw_credentials_leak(connection)
 
-            self.context.read_prepared_dict()
-            self.context.read_partial_tables_dicts()
             self._prepare_output_dir()
 
             await self._prepare_schemas_lists(connection)
             await self._prepare_tables_lists(connection)
+            await self._warn_useless_rules(connection)
             await self._prepare_exclusions(connection)
             await self._fetch_sequences_data(connection)
             await self._warn_infra_leaks(connection)
@@ -1014,6 +1012,3 @@ class DumpMode:
         finally:
             if connection:
                 await connection.close()
-
-            if self.context.options.save_dicts:
-                save_dicts_info_file(self.context.options)

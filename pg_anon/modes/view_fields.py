@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 from prettytable import PrettyTable, TableStyle
@@ -6,7 +7,7 @@ from prettytable import PrettyTable, TableStyle
 from pg_anon.common.db_utils import create_connection, get_partition_ancestors_map, get_scan_fields_list
 from pg_anon.common.dto import FieldInfo
 from pg_anon.common.errors import ErrorCode, PgAnonError
-from pg_anon.common.utils import get_dict_rule_for_table, resolve_table_rule
+from pg_anon.common.utils import find_field_rule, resolve_table_rule
 from pg_anon.context import Context
 
 ORM_SCHEMA_KEY = "schema"
@@ -105,7 +106,6 @@ class ViewFieldsMode:
     def __init__(self, context: Context) -> None:
         self.context = context
         self._output_fields_limit: int | None = context.options.fields_count
-        self._filter_dict_rule: dict | None = None
         self.fields: list[FieldInfo] | None = None
         self.table: PrettyTable | None = None
         self.json: str | None = None
@@ -113,45 +113,23 @@ class ViewFieldsMode:
         self.empty_data_filler: str = "---"
         self._orm_index: dict[str, tuple[str, dict[str, str]]] | None = None
         self._partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        self._init_filter_dict_rule()
 
-    def _init_filter_dict_rule(self) -> None:
-        self._filter_dict_rule = {}
-        has_schema: bool = False
-        has_table: bool = False
+    def _fits_filters(self, field: FieldInfo) -> bool:
+        """Schema and table both fit; within one part the name or the mask is enough, as in the dump filters."""
+        schema_fits = self._name_fits(field.nspname, self.context.options.schema_name, self.context.options.schema_mask)
+        table_fits = self._name_fits(field.relname, self.context.options.table_name, self.context.options.table_mask)
+        return schema_fits and table_fits
 
-        if self.context.options.schema_name:
-            self._filter_dict_rule["schema"] = self.context.options.schema_name
-            has_schema = True
-
-        if self.context.options.schema_mask:
-            self._filter_dict_rule["schema_mask"] = self.context.options.schema_mask
-            has_schema = True
-
-        if self.context.options.table_name:
-            self._filter_dict_rule["table"] = self.context.options.table_name
-            has_table = True
-
-        if self.context.options.table_mask:
-            self._filter_dict_rule["table_mask"] = self.context.options.table_mask
-            has_table = True
-
-        if has_schema and not has_table:
-            self._filter_dict_rule["table_mask"] = "*"
-
-        if not has_schema and has_table:
-            self._filter_dict_rule["schema_mask"] = "*"
-
-    def _check_by_filters(self, field: FieldInfo) -> bool:
-        if self._filter_dict_rule is None:
+    @staticmethod
+    def _name_fits(name: str, filter_name: str | None, filter_mask: str | None) -> bool:
+        """One part of the filter: not given, the exact name, or the regular expression ("*" means all names)."""
+        if not filter_name and not filter_mask:
+            return True
+        if name == filter_name:
+            return True
+        if not filter_mask:
             return False
-        return bool(
-            get_dict_rule_for_table(
-                dictionary_rules=[self._filter_dict_rule],
-                schema=field.nspname,
-                table=field.relname,
-            )
-        )
+        return filter_mask == "*" or re.search(filter_mask, name) is not None
 
     async def _get_fields_for_view(self) -> list[FieldInfo]:
         """Get scanning fields for view mode."""
@@ -163,7 +141,7 @@ class ViewFieldsMode:
         result = []
         for field in fields_list:
             field_info = FieldInfo(**field)
-            if not self._filter_dict_rule or self._check_by_filters(field_info):
+            if self._fits_filters(field_info):
                 result.append(field_info)
 
         return result
@@ -202,8 +180,8 @@ class ViewFieldsMode:
             if table not in table_rules:
                 table_rules[table] = resolve_table_rule(
                     table,
-                    self.context.prepared_dictionary_obj["dictionary"],
-                    self.context.prepared_dictionary_obj.get("dictionary_exclude"),
+                    self.context.sens_dict.rules,
+                    self.context.sens_dict.excludes,
                     self._partition_ancestors,
                 )
             include_rule, excluded = table_rules[table]
@@ -213,10 +191,7 @@ class ViewFieldsMode:
 
             if include_rule and field.column_name in include_rule.get("fields", {}):
                 field.rule = include_rule["fields"][field.column_name]
-                # a merged rule knows the file of each field
-                field.dict_file_name = include_rule.get("field_dict_file_names", {}).get(
-                    field.column_name, include_rule["dict_file_name"]
-                )
+                field.dict_file_name = self._file_of_field(field)
                 fields_with_find_rules.append(field)
                 continue
 
@@ -226,6 +201,18 @@ class ViewFieldsMode:
                 fields_with_find_rules.append(field)
 
         self.fields = fields_with_find_rules
+
+    def _file_of_field(self, field: FieldInfo) -> str:
+        """The file of the rule that gives the function of the field."""
+        rule = find_field_rule(
+            (field.nspname, field.relname),
+            field.column_name,
+            self.context.sens_dict.rules,
+            self._partition_ancestors,
+        )
+        if rule is None:
+            raise PgAnonError(ErrorCode.INTERNAL_ERROR, f"No rule gives the function of the field {field.column_name}")
+        return self.context.sens_dict.field_file(rule, field.column_name)
 
     def _prepare_table(self) -> None:
         self.table = PrettyTable(
@@ -301,7 +288,7 @@ class ViewFieldsMode:
 
         if self._output_fields_limit is not None and self._output_fields_limit < 1:
             raise PgAnonError(ErrorCode.INVALID_LIMIT, "Fields count must be greater than zero!")
-        self.context.read_prepared_dict(save_dict_file_name_for_each_rule=True)
+        self.context.read_dicts()
         if self.context.options.orm_dict_file:
             self._orm_index = _load_orm_index(self.context.options.orm_dict_file)
         await self._output_fields()

@@ -75,7 +75,7 @@ def _rules(fields: dict[str, str], tables: tuple[str, ...], columns: tuple[str, 
             {
                 "dictionary": [
                     rule(ORDERS, email=E),
-                    {"schema": "sp", "table_mask": "^orders_2024", "fields": {"note": "'M'"}},
+                    {"schema": "sp", "table": "orders_2024", "fields": {"note": "'M'"}},
                 ]
             },
             {
@@ -84,7 +84,7 @@ def _rules(fields: dict[str, str], tables: tuple[str, ...], columns: tuple[str, 
                 "sp.orders_2024_def.note": "'M'",
                 "sp_archive.orders_2023.note": NO_RULE,
             },
-            id="mask-merged-with-root",
+            id="middle-rule-merged-with-root",
         ),
         pytest.param(
             {"dictionary": [], "dictionary_exclude": [ORDERS]},

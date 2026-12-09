@@ -4,8 +4,5 @@
     ],
     "dictionary_exclude": [
         {"schema_mask": ".*", "table_mask": "*"}
-    ],
-    "validate_tables": [
-        {"schema": "hr", "table": "department"}
     ]
 }

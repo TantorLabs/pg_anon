@@ -65,6 +65,66 @@
         }
       }
     },
+    "/api/stateless/dict/check": {
+      "post": {
+        "tags": [
+          "Stateless"
+        ],
+        "summary": "Check dictionaries without a database",
+        "description": "Check each dictionary on its own. The kind of each dictionary is found by its sections.",
+        "operationId": "dict_check_api_stateless_dict_check_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DictCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/stateless/scan": {
       "post": {
         "tags": [
@@ -882,6 +942,92 @@
         ],
         "title": "DbConnectionParams"
       },
+      "DictCheckRequest": {
+        "properties": {
+          "dict_contents": {
+            "items": {
+              "$ref": "#/components/schemas/DictionaryContent"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Dict Contents"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dict_contents"
+        ],
+        "title": "DictCheckRequest"
+      },
+      "DictProblemModel": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "title": "File",
+            "description": "The file name, or the dictionary name of the request."
+          },
+          "path": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path",
+            "description": "Keys and numbers from the root of the dictionary."
+          },
+          "line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Line",
+            "description": "Line of the problem, from 1."
+          },
+          "column": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column",
+            "description": "Column of the problem in characters, from 1."
+          },
+          "error": {
+            "type": "string",
+            "title": "Error",
+            "description": "What is wrong."
+          }
+        },
+        "type": "object",
+        "required": [
+          "file",
+          "path",
+          "line",
+          "column",
+          "error"
+        ],
+        "title": "DictProblemModel"
+      },
       "DictionaryContent": {
         "properties": {
           "name": {
@@ -1219,6 +1365,14 @@
           "message": {
             "type": "string",
             "title": "Message"
+          },
+          "details": {
+            "items": {
+              "$ref": "#/components/schemas/DictProblemModel"
+            },
+            "type": "array",
+            "title": "Details",
+            "description": "Problems of the input dictionaries; empty for other errors."
           }
         },
         "type": "object",
@@ -1980,6 +2134,10 @@
             "type": "integer",
             "title": "Total Rows Count"
           },
+          "table_rows_count": {
+            "type": "integer",
+            "title": "Table Rows Count"
+          },
           "rows_before": {
             "items": {
               "items": {
@@ -2007,6 +2165,7 @@
           "table_name",
           "field_names",
           "total_rows_count",
+          "table_rows_count",
           "rows_before",
           "rows_after"
         ],
