@@ -61,6 +61,7 @@ from pg_anon.common.utils import (
     get_major_version,
     get_pg_util_version,
     is_max_locks_error,
+    limit_threads_to_connections,
     log_rules_for_parent_tables,
     only_partition_ancestors,
     resolve_schemas,
@@ -973,6 +974,7 @@ class DumpMode:
     async def run(self) -> None:
         """Run the dump mode to export anonymized database data."""
         self.context.logger.info("-------------> Started dump")
+        limit_threads_to_connections(self.context.options.db_connections_per_process)
         connection = None
 
         try:

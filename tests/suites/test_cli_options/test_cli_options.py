@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -47,6 +50,61 @@ async def test_db_passfile_authenticates_dump(
     res = await PgAnonApp(build_run_options(args)).run()
     assert res.result_code == ResultCode.DONE, "dump with --db-passfile (without --db-user-password) must succeed"
     assert (Path(out) / "metadata.json").exists()
+
+
+async def _threads_in_event_loop_pool(jobs: int) -> int:
+    """Run slow jobs in the default thread pool of the event loop and count the threads they used."""
+
+    def slow_job() -> int:
+        time.sleep(0.05)
+        return threading.get_ident()
+
+    loop = asyncio.get_running_loop()
+    thread_ids = await asyncio.gather(*(loop.run_in_executor(None, slow_job) for _ in range(jobs)))
+    return len(set(thread_ids))
+
+
+async def test_dump_uses_no_more_threads_than_db_connections(source_db, db_params):
+    """Dump files are written and compressed on no more threads than --db-connections."""
+    db_connections = 2
+    args = _common_args(db_params, source_db, mode="dump") + [
+        f"--db-user-password={db_params.test_db_user_password}",
+        f"--prepared-sens-dict-file={input_dict('empty.py')}",
+        f"--output-dir={output_path('db_connections_threads')}",
+        f"--db-connections={db_connections}",
+        "--clear-output-dir",
+    ]
+
+    res = await PgAnonApp(build_run_options(args)).run()
+    assert res.result_code == ResultCode.DONE
+
+    assert await _threads_in_event_loop_pool(jobs=4 * db_connections) <= db_connections
+
+
+async def test_restore_uses_no_more_threads_than_db_connections(source_db, target_db, pg_anon_runner):
+    """Dump files are read and unpacked on no more threads than --db-connections of the restore."""
+    out = output_path("db_connections_threads_restore")
+    res = await pg_anon_runner.run(
+        "dump",
+        source_db,
+        [
+            f"--prepared-sens-dict-file={input_dict('empty.py')}",
+            f"--output-dir={out}",
+            "--db-connections=4",
+            "--clear-output-dir",
+        ],
+    )
+    assert res.result_code == ResultCode.DONE
+
+    db_connections = 2
+    res = await pg_anon_runner.run(
+        "restore",
+        target_db,
+        [f"--input-dir={out}", f"--db-connections={db_connections}", "--drop-custom-check-constr"],
+    )
+    assert res.result_code == ResultCode.DONE
+
+    assert await _threads_in_event_loop_pool(jobs=4 * db_connections) <= db_connections
 
 
 async def test_pgpassword_env_var_authenticates_dump(

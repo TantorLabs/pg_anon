@@ -62,6 +62,7 @@ from pg_anon.common.utils import (
     format_names_summary,
     get_major_version_parts,
     get_pg_util_version,
+    limit_threads_to_connections,
     log_rules_for_parent_tables,
     only_partition_ancestors,
     parse_version,
@@ -1713,6 +1714,7 @@ class RestoreMode:
     async def run(self) -> None:
         """Run the restore mode to import data into the target database."""
         self.context.logger.info("-------------> Started restore")
+        limit_threads_to_connections(self.context.options.db_connections_per_process)
         connection = None
 
         try:

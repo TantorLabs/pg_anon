@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import concurrent.futures
 import decimal
 import json
@@ -310,6 +311,14 @@ def get_folder_size(folder_path: str | Path) -> int:
             total_size += future.result()
 
     return total_size
+
+
+def limit_threads_to_connections(db_connections: int) -> None:
+    """Give the event loop one thread per database connection for blocking work."""
+    # asyncpg reads and writes COPY files in this pool, and a connection waits for its chunk before the next one
+    asyncio.get_running_loop().set_default_executor(
+        concurrent.futures.ThreadPoolExecutor(max_workers=max(1, db_connections))
+    )
 
 
 def simple_slugify(value: str) -> str:
