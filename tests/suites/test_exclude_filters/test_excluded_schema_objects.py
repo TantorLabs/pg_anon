@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 OBJECTS_DB = "pg_anon_exclude_filters_objects"
 
+APP_TRIGGERS = {"audit_ddl.2", "audit_ddl$2", "audit_ddl-2"}
+
 # the dump quotes "Old Types" and leaves plain_types as is, so both forms of names are covered
 OBJECTS_DDL = """
 CREATE SCHEMA app;
@@ -28,6 +30,11 @@ CREATE TYPE "Old Types".tone AS ENUM ('red');
 CREATE SCHEMA plain_types;
 CREATE TYPE plain_types.size AS ENUM ('s');
 CREATE DOMAIN plain_types.positive AS int CHECK (VALUE > 0);
+
+CREATE FUNCTION app.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+CREATE EVENT TRIGGER "audit_ddl.2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
+CREATE EVENT TRIGGER "audit_ddl$2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
+CREATE EVENT TRIGGER "audit_ddl-2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
 
 CREATE SCHEMA audit;
 CREATE FUNCTION audit.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
@@ -105,11 +112,12 @@ async def event_trigger_dump(pg_anon_runner, db_params, objects_db, name: str, o
     return out
 
 
-async def assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, options):
+async def assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, options):
     res = await restore(pg_anon_runner, db_params, target_db, in_dir=out, extra=options)
 
     assert res.result_code == ResultCode.DONE, f"restore failed: {res.error_message}"
-    assert not await db_manager.fetch(target_db, "SELECT evtname FROM pg_event_trigger")
+    triggers = await db_manager.fetch(target_db, "SELECT evtname FROM pg_event_trigger")
+    assert {row["evtname"] for row in triggers} == APP_TRIGGERS
     rows = await db_manager.fetch(target_db, "SELECT count(*) AS count FROM app.t")
     assert rows[0]["count"] == 2
 
@@ -124,11 +132,12 @@ async def test_event_trigger_of_schema_excluded_on_dump_is_left_out(
 
     metadata = json.loads((Path(out) / "structure.json").read_text())
     assert metadata["event_triggers"] == {
-        "audit_ddl": {"trigger_name": "audit_ddl", "function_schema": "audit", "is_excluded": True}
+        **{name: {"trigger_name": name, "function_schema": "app", "is_excluded": False} for name in APP_TRIGGERS},
+        "audit_ddl": {"trigger_name": "audit_ddl", "function_schema": "audit", "is_excluded": True},
     }
     assert metadata["excluded_event_triggers"] == ["audit_ddl"], "older versions read only this key"
 
-    await assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, [])
+    await assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, [])
 
 
 async def test_event_trigger_of_schema_excluded_on_restore_is_left_out(
@@ -140,7 +149,7 @@ async def test_event_trigger_of_schema_excluded_on_restore_is_left_out(
     assert metadata["event_triggers"]["audit_ddl"]["is_excluded"] is False
     assert "excluded_event_triggers" not in metadata
 
-    await assert_restored_without_event_trigger(
+    await assert_only_app_triggers_restored(
         pg_anon_runner, db_params, db_manager, target_db, out, ["--exclude-schema-name=audit"]
     )
 
@@ -157,4 +166,4 @@ async def test_old_dump_drops_event_triggers_by_the_old_key(
     del metadata["event_triggers"]
     metadata_path.write_text(json.dumps(metadata))
 
-    await assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, [])
+    await assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, [])

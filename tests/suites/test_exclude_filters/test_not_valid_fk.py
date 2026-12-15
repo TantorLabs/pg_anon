@@ -27,6 +27,13 @@ INSERT INTO refs.empty_child VALUES (1, NULL);
 
 CREATE TABLE refs.excluded_parent (id int PRIMARY KEY);
 INSERT INTO refs.excluded_parent SELECT generate_series(1, 3);
+CREATE TABLE refs.orders (
+    id int PRIMARY KEY,
+    parent_id int,
+    CONSTRAINT orders_fk FOREIGN KEY (parent_id) REFERENCES refs.excluded_parent(id),
+    CONSTRAINT orders_fk_2 FOREIGN KEY (id) REFERENCES refs.empty_child(id)
+);
+INSERT INTO refs.orders VALUES (1, 1);
 CREATE TABLE refs.idle_child (id int PRIMARY KEY, parent_id int REFERENCES refs.excluded_parent(id));
 """
 
@@ -209,3 +216,8 @@ async def test_fk_without_rows_to_check_stays_valid(fk_cases_restored):
 @pytest.mark.min_pg(120000)
 async def test_fk_to_a_partition_without_data_is_not_valid(fk_cases_restored):
     assert fk_cases_restored["event_links_event_id_event_day_fkey"] is False
+
+
+async def test_not_valid_fk_keeps_valid_key_with_same_prefix(fk_cases_restored):
+    assert fk_cases_restored["orders_fk"] is False
+    assert fk_cases_restored["orders_fk_2"] is True

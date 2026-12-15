@@ -1,0 +1,116 @@
+{
+    "created": "14/12/2026 15:53:52",
+    "pg_version": "15.20",
+    "pg_dump_version": "15.20",
+    "dictionary_content_hash": {
+        "tests/suites/test_partial_tangle/input_dict/empty.py": "1b160dc3efe1acdcda5bb868abfc3a1a2584ce35759e8ed5c23eaac33da47ea6"
+    },
+    "prepared_sens_dict_files": "tests/suites/test_partial_tangle/input_dict/empty.py",
+    "dbg_stage_2_validate_data": false,
+    "dbg_stage_3_validate_full": false,
+    "seq_lastvals": {
+        "demo.counter": {
+            "schema": "demo",
+            "table": "masking_check",
+            "seq_name": "counter",
+            "value": 2,
+            "is_excluded": false
+        },
+        "demo.counter_history": {
+            "schema": "demo",
+            "table": "masking_check_history",
+            "seq_name": "counter_history",
+            "value": 40,
+            "is_excluded": false
+        }
+    },
+    "views": {
+        "report": {
+            "view_schema": "demo",
+            "view_name": "report",
+            "view_type": "view",
+            "table_schema": "demo",
+            "table_name": "masking_check",
+            "is_excluded": false
+        },
+        "report_history": {
+            "view_schema": "demo",
+            "view_name": "report_history",
+            "view_type": "view",
+            "table_schema": "demo",
+            "table_name": "masking_check_history",
+            "is_excluded": false
+        }
+    },
+    "indexes": {
+        "masking_check_pkey": {
+            "schema": "demo",
+            "table": "masking_check",
+            "index_name": "masking_check_pkey",
+            "is_excluded": false,
+            "parent_index_schema": null,
+            "parent_index_name": null
+        },
+        "demo_idx": {
+            "schema": "demo",
+            "table": "masking_check",
+            "index_name": "demo_idx",
+            "is_excluded": false,
+            "parent_index_schema": null,
+            "parent_index_name": null
+        },
+        "masking_check_history_pkey": {
+            "schema": "demo",
+            "table": "masking_check_history",
+            "index_name": "masking_check_history_pkey",
+            "is_excluded": false,
+            "parent_index_schema": null,
+            "parent_index_name": null
+        },
+        "demo_idx_history": {
+            "schema": "demo",
+            "table": "masking_check_history",
+            "index_name": "demo_idx_history",
+            "is_excluded": false,
+            "parent_index_schema": null,
+            "parent_index_name": null
+        }
+    },
+    "constraints": {},
+    "files": {
+        "dcbb342758b2870f90df749a650eaf66.bin.gz": {
+            "schema": "demo",
+            "table": "masking_check",
+            "rows": "2"
+        },
+        "a578aae209da94ce29afc7cd447a48bf.bin.gz": {
+            "schema": "demo",
+            "table": "masking_check_history",
+            "rows": "1"
+        }
+    },
+    "schemas": [
+        "anon_funcs",
+        "demo",
+        "public"
+    ],
+    "total_rows": 3,
+    "db_size": 7863655,
+    "extensions": {
+        "pgcrypto": {
+            "schema": "public",
+            "name": "pgcrypto",
+            "version": "1.3",
+            "relocatable": true,
+            "is_excluded_by_schema": false
+        },
+        "plpgsql": {
+            "schema": "pg_catalog",
+            "name": "plpgsql",
+            "version": "1.0",
+            "relocatable": false,
+            "is_excluded_by_schema": false
+        }
+    },
+    "event_triggers": {}
+}

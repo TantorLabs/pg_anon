@@ -13,6 +13,9 @@ Extensions are created before the structure — see [Extensions](../how-it-works
 
 The restore checks its dictionaries before it connects to the database. To check them without a database, use [`pg_anon dict check`](dict.md).
 
+Before loading data, `pg_anon` checks that all required tables exist in the target database.
+If a table is missing, the restore stops before any data is loaded.
+
 ---
 
 ## Full restore (`restore`) mode
@@ -82,6 +85,21 @@ pg_anon sync-data-restore \
     --input-dir=path/to/my_sync_data_dump \
     --verbose=debug
 ```
+
+---
+
+## Restore into an existing database
+
+With `--clean-db`, `pg_anon` uses `pg_restore --clean --if-exists` to replace objects from the dump.
+It keeps existing schemas, including their owners, permissions and comments. It creates missing schemas.
+Extra tables are allowed, even in the same schema.
+
+> **Warning:** When `--clean-db` replaces a partitioned table, PostgreSQL drops all its partitions,
+> including those you excluded or those missing from the dump. To keep their data, exclude the parent table.
+
+Back up the target before you start. A failed restore can leave tables empty or without indexes.
+
+`sync-data-restore` only loads data and does not clean the target.
 
 ---
 
@@ -211,15 +229,6 @@ If the rows do not match, `ALTER TABLE` fails and shows the first row that does 
 
 ---
 
-## Checks during restore
-
-- **Missing tables.** Before data loading, `pg_anon` checks that the target has all tables to restore. If not,
-  the restore stops and no data is loaded.
-- **Extra tables.** Without `--clean-db`, extra tables in the target are fine. With `--clean-db`, `restore` stops
-  with `TARGET_HAS_EXTRA_TABLES`: `--clean-db` does not drop tables that are not in the dump.
-
----
-
 ## Options
 
 ### Common pg_anon options:
@@ -265,7 +274,7 @@ If the rows do not match, `ALTER TABLE` fails and shows the first row that does 
 | `--pg-restore`                       | No       | Path to the `pg_restore` Postgres tool (default `/usr/bin/pg_restore`).                                                                                                                                                                                                              |
 | `--pg-restore-options`               | No       | Additional options passed to `pg_restore` as is, at your own risk. Example: `"--no-comments --no-table-access-method"`. See [Options for pg_restore](#options-for-pg_restore). |
 | `--keep-fdw-user-mappings`           | No       | Restore FDW `USER MAPPING` entries instead of stripping them; stripped by default. See [Security](../security.md#foreign-data-wrappers-fdw). (default: false)                                                                                         |
-| `--clean-db`                         | No       | Cleans the database objects before restoring (if they exist in the dump). Mutually exclusive with `--drop-db`.                                                                                                                                       |
+| `--clean-db`                         | No       | Replaces objects from the dump and keeps existing schemas. See [Restore into an existing database](#restore-into-an-existing-database). Mutually exclusive with `--drop-db`. |
 | `--drop-db`                          | No       | Drop target database before restore. Mutually exclusive with `--clean-db`.                                                                                                                                                                           |
 | `--ignore-privileges`                | No       | Ignore privileges from source db.                                                                                                                                                                                                                    |
 | `--save-dicts`                       | No       | Duplicate all input dictionaries into the operation's run directory under `pg_anon_runs`. Useful for debugging or integration purposes.                                                                                                                                              |

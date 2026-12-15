@@ -4,7 +4,6 @@ import json
 import re
 import shlex
 import subprocess
-from collections import defaultdict
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -101,7 +100,8 @@ class RestoreMode:
     _skip_pre_data_restore: bool = False
     _skip_post_data_restore: bool = False
 
-    _restored_schemas: list[str]
+    _schemas_to_skip: list[str]  # Schemas created by pg_anon before pg_restore.
+    _schemas_to_preserve: set[str]  # Existing schemas whose metadata must also stay intact.
 
     _metadata_extensions: dict[str, dict[str, Any]]
     _available_extensions: dict[str, dict[str, Any]]
@@ -272,19 +272,15 @@ class RestoreMode:
             )
 
     @staticmethod
-    async def _fetch_target_tables(connection: Connection, only_roots: bool = False) -> set[tuple[str, str]]:
+    async def _fetch_target_tables(connection: Connection) -> set[tuple[str, str]]:
         """Read tables from the catalog, partitioned parents included, without the privilege filter of get_db_tables."""
-        roots_only_clause = "AND p.oid IS NULL" if only_roots else ""
         rows = await connection.fetch(
             f"""
             SELECT n.nspname, c.relname
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            LEFT JOIN pg_inherits inh ON inh.inhrelid = c.oid
-            LEFT JOIN pg_class p ON p.oid = inh.inhparent AND p.relkind = 'p'
             WHERE c.relkind IN ('r', 'p')
               AND {schemas_filter("n.nspname")}
-              {roots_only_clause}
             """  # noqa: S608
         )
         return {(row[0], row[1]) for row in rows}
@@ -369,62 +365,17 @@ class RestoreMode:
             f"Use partial dictionaries to restore a subset.",
         )
 
-    def _tables_in_structure(self, tables: set[tuple[str, str]]) -> set[tuple[str, str]]:
-        """Return the given tables that the dump creates."""
-        tables_by_schema: dict[str, list[str]] = defaultdict(list)
-        for schema, table in tables:
-            tables_by_schema[schema].append(table)
-
-        found = set()
-        for schema, names in tables_by_schema.items():
-            toc_lines = read_toc_lines(
-                self.context.pg_restore,
-                self.input_dir / "pre_data.backup",
-                env=self._make_pg_restore_env(),
-                schemas=[schema],
-                tables=names,
-            )
-            found |= {
-                (schema, name) for name in names if any(table_entry_matches(line, schema, name) for line in toc_lines)
-            }
-        return found
-
-    async def _check_no_extra_tables_in_target(self, connection: Connection) -> None:
-        if not self.context.options.clean_db:
-            return
-        if self.context.options.mode in (AnonMode.SYNC_DATA_RESTORE, AnonMode.SYNC_STRUCT_RESTORE):
-            return
-
-        # the lists choose tables of the dump, so a table that the dump does not have is extra with them too
-        dumped_tables = {(info["schema"], info["table"]) for info in (self.metadata.files or {}).values()}
-
-        target_tables = await self._fetch_target_tables(connection, only_roots=True)
-        extras = target_tables - dumped_tables
-        if extras:
-            # partitioned roots and tables with excluded data have no data file, but the dump creates them
-            extras -= self._tables_in_structure(extras)
-        if not extras:
-            return
-
-        sorted_extras = sorted(extras)
-        preview = ", ".join(f'"{s}"."{t}"' for s, t in sorted_extras[:10])
-        if len(sorted_extras) > 10:
-            preview += f", ... (+{len(sorted_extras) - 10} more)"
-        raise PgAnonError(
-            ErrorCode.TARGET_HAS_EXTRA_TABLES,
-            f"Target DB has {len(sorted_extras)} table(s) not present in the dump: {preview}. "
-            "--clean-db would leave them untouched — aborting to avoid silent data loss.",
-        )
-
     def _common_toc_blacklist(self) -> list[re.Pattern[str]]:
         """Patterns of the entries that no restore takes from the TOC: excluded schemas, extensions and the like."""
-        blacklist = schema_entry_patterns(self._excluded_schemas)
+        blacklist = schema_entry_patterns(self._excluded_schemas | self._schemas_to_preserve)
 
-        if self._restored_schemas:
-            blacklist.extend([re.compile(rf".*SCHEMA - {re.escape(schema)}") for schema in self._restored_schemas])
+        if self._schemas_to_skip:
+            blacklist.extend(
+                [re.compile(rf".*SCHEMA - {re.escape(schema)}(?:\s|$)") for schema in self._schemas_to_skip]
+            )
 
         for trigger_name in self._excluded_event_triggers():
-            blacklist.append(re.compile(rf".*EVENT TRIGGER - {re.escape(trigger_name)}\b"))
+            blacklist.append(re.compile(rf".*EVENT TRIGGER - {re.escape(trigger_name)}(?:\s|$)"))
 
         # Extensions are always saved in metadata (even for full dumps)
         # and created separately by _create_extensions.
@@ -546,14 +497,14 @@ class RestoreMode:
                 rf"{re.escape(constraint['constraint_name'])}"
             )
             # the owner of the entry goes after the name of the key
-            entry_pattern = re.compile(pattern + r"\s")
+            entry_pattern = re.compile(pattern + r"(?:\s|$)")
             skipped_by_dump = any(entry_pattern.match(line) for line in skipped_lines)
             cut_by_lists = any(entry_pattern.match(line) for line in dependent_lines)
             if self._fk_is_created_by_pg_anon(
                 constraint, ref_leaves, from_leaves, excluded, skipped_by_dump, cut_by_lists
             ):
                 self._not_valid_fk.append(constraint)
-                patterns.append(re.compile(pattern))
+                patterns.append(entry_pattern)
         return patterns
 
     def _fk_lines_cut_from_toc(self, excluded: set[tuple[str, str]]) -> tuple[list[str], list[str]]:
@@ -607,28 +558,32 @@ class RestoreMode:
 
         for schema, table in self.context.black_listed_tables:
             # Make blacklist for TABLE, DEFAULT, TRIGGER, RULE
-            blacklist.append(re.compile(rf".*(TABLE|DEFAULT|TRIGGER|RULE) {re.escape(schema)} {re.escape(table)}"))
+            blacklist.append(
+                re.compile(rf".*(TABLE|DEFAULT|TRIGGER|RULE) {re.escape(schema)} {re.escape(table)}(?:\s|$)")
+            )
             # Update blacklist for CONSTRAINT
-            blacklist.append(re.compile(rf"(?<!FK )CONSTRAINT {re.escape(schema)} {re.escape(table)}"))
+            blacklist.append(re.compile(rf"(?<!FK )CONSTRAINT {re.escape(schema)} {re.escape(table)}(?:\s|$)"))
 
         for schema, table in self.context.white_listed_tables:
             # Make whitelist for TABLE, DEFAULT, CONSTRAINT, FK CONSTRAINT, TRIGGER, RULE
-            whitelist.append(re.compile(rf".*(TABLE|DEFAULT|TRIGGER|RULE) {re.escape(schema)} {re.escape(table)}"))
+            whitelist.append(
+                re.compile(rf".*(TABLE|DEFAULT|TRIGGER|RULE) {re.escape(schema)} {re.escape(table)}(?:\s|$)")
+            )
             # Update whitelist for CONSTRAINT
-            whitelist.append(re.compile(rf"(?<!FK )CONSTRAINT {re.escape(schema)} {re.escape(table)}"))
+            whitelist.append(re.compile(rf"(?<!FK )CONSTRAINT {re.escape(schema)} {re.escape(table)}(?:\s|$)"))
 
         if self.metadata.sequences_last_values:
             for seq in self.metadata.sequences_last_values.values():
                 # Update blacklist for SEQUENCE, SEQUENCE OWNED BY
                 if seq["is_excluded"] or (seq["schema"], seq["table"]) in self.context.black_listed_tables:
                     blacklist.append(
-                        re.compile(rf".*SEQUENCE.*{re.escape(seq['schema'])} {re.escape(seq['seq_name'])}")
+                        re.compile(rf".*SEQUENCE.*{re.escape(seq['schema'])} {re.escape(seq['seq_name'])}(?:\s|$)")
                     )
 
                 # Update whitelist for SEQUENCE, SEQUENCE OWNED BY
                 if not seq["is_excluded"] and (seq["schema"], seq["table"]) in self.context.white_listed_tables:
                     whitelist.append(
-                        re.compile(rf".*SEQUENCE.*{re.escape(seq['schema'])} {re.escape(seq['seq_name'])}")
+                        re.compile(rf".*SEQUENCE.*{re.escape(seq['schema'])} {re.escape(seq['seq_name'])}(?:\s|$)")
                     )
 
         if self.metadata.indexes:
@@ -638,13 +593,13 @@ class RestoreMode:
                 # Update blacklist for INDEX
                 if index["is_excluded"] or (index["schema"], index["table"]) in self.context.black_listed_tables:
                     blacklist.append(
-                        re.compile(rf".*INDEX {re.escape(index['schema'])} {re.escape(index['index_name'])}")
+                        re.compile(rf".*INDEX {re.escape(index['schema'])} {re.escape(index['index_name'])}(?:\s|$)")
                     )
 
                 # Update whitelist for INDEX
                 if not index["is_excluded"] and (index["schema"], index["table"]) in self.context.white_listed_tables:
                     whitelist.append(
-                        re.compile(rf".*INDEX {re.escape(index['schema'])} {re.escape(index['index_name'])}")
+                        re.compile(rf".*INDEX {re.escape(index['schema'])} {re.escape(index['index_name'])}(?:\s|$)")
                     )
 
             excluded_index_keys: set[tuple[str, str]] = {
@@ -661,7 +616,7 @@ class RestoreMode:
                     blacklist.append(
                         re.compile(
                             rf".*INDEX ATTACH {re.escape(idx['schema'])} "
-                            rf"{re.escape(idx['index_name'])}"
+                            rf"{re.escape(idx['index_name'])}(?:\s|$)"
                         )
                     )
 
@@ -674,7 +629,7 @@ class RestoreMode:
                     or view["table_schema"] in self._excluded_schemas
                 ):
                     blacklist.append(
-                        re.compile(rf".*VIEW {re.escape(view['view_schema'])} {re.escape(view['view_name'])}")
+                        re.compile(rf".*VIEW {re.escape(view['view_schema'])} {re.escape(view['view_name'])}(?:\s|$)")
                     )
 
                 # Update whitelist for VIEW, MATERIALIZED VIEW
@@ -683,7 +638,7 @@ class RestoreMode:
                     and (view["table_schema"], view["table_name"]) in self.context.white_listed_tables
                 ):
                     whitelist.append(
-                        re.compile(rf".*VIEW {re.escape(view['view_schema'])} {re.escape(view['view_name'])}")
+                        re.compile(rf".*VIEW {re.escape(view['view_schema'])} {re.escape(view['view_name'])}(?:\s|$)")
                     )
 
         if self.metadata.constraints:
@@ -704,7 +659,7 @@ class RestoreMode:
                 fk_regex = re.compile(
                     rf".*FK CONSTRAINT {re.escape(constraint['table_schema_from'])} "
                     rf"{re.escape(constraint['table_name_from'])} "
-                    rf"{re.escape(constraint['constraint_name'])}"
+                    rf"{re.escape(constraint['constraint_name'])}(?:\s|$)"
                 )
 
                 in_excluded_schema = any(schema in self._excluded_schemas for schema, _ in all_leaves)
@@ -1004,30 +959,32 @@ class RestoreMode:
                 await connection.execute(query)
 
     def _extract_schemas_from_toc(self) -> set[str]:
-        """Read the schemas the dump creates from the TOC of pre_data, for dumps that have no schemas in metadata."""
+        """Read schema names from pre-data when the dump has no schema list."""
         return schemas_in_toc(read_toc_lines(self.context.pg_restore, self.input_dir / "pre_data.backup"))
 
-    async def _create_schemas(self, connection: Connection) -> None:
-        self._restored_schemas = []
-        if not self._is_legacy_dump:
-            # the TOC is not filtered by a whitelist, so pg_restore creates the schemas itself
-            return
-
-        if self.metadata.partial_dump_schemas:
-            self._restored_schemas = copy(self.metadata.partial_dump_schemas)
-        elif self.context.black_listed_tables or self._whitelist_active:
+    async def _prepare_schemas(self, connection: Connection) -> None:
+        """Preserve existing schemas during clean restore and create missing ones for legacy dumps."""
+        self._schemas_to_skip = []
+        self._schemas_to_preserve = set()
+        schemas_to_create = []
+        if self._is_legacy_dump and self.metadata.partial_dump_schemas:
+            schemas_to_create = self.metadata.partial_dump_schemas
+        elif self._is_legacy_dump and (self.context.black_listed_tables or self._whitelist_active):
             table_schemas = {schema for schema, _ in self.context.tables}
             toc_schemas = self._extract_schemas_from_toc()
-            self._restored_schemas = list(table_schemas | toc_schemas)
+            schemas_to_create = list(table_schemas | toc_schemas)
 
-        self._restored_schemas = [schema for schema in self._restored_schemas if schema not in self._excluded_schemas]
-        if not self._restored_schemas:
-            return
+        if self.context.options.clean_db and not self._skip_pre_data_restore:
+            schemas = self.metadata.schemas or schemas_to_create or self._extract_schemas_from_toc()
+            self._schemas_to_preserve = set(schemas).intersection(await get_available_schemas(connection))
 
-        for schema in self._restored_schemas:
+        for schema in schemas_to_create:
+            if schema in self._excluded_schemas or schema in self._schemas_to_preserve:
+                continue
             query = f'CREATE SCHEMA IF NOT EXISTS "{schema}"'
             self.context.logger.info(query)
             await connection.execute(query)
+            self._schemas_to_skip.append(schema)
 
     async def _create_extensions(self, connection: Connection) -> None:
         """Create extensions from metadata, each in the schema it had in the source."""
@@ -1138,8 +1095,8 @@ class RestoreMode:
         await connection.execute(query)
         self._available_schemas.append(schema)
 
-        if schema not in self._restored_schemas:
-            self._restored_schemas.append(schema)
+        if schema not in self._schemas_to_skip:
+            self._schemas_to_skip.append(schema)
 
     async def _create_objects_from_ddl(self, connection: Connection) -> None:  # noqa: C901
         """Create custom objects from the DDL of a 1.12.0 or older partial dump, newer dumps have them in the TOC."""
@@ -1741,9 +1698,8 @@ class RestoreMode:
                 await check_required_connections(connection, self.context.options.db_connections_per_process + 2)
 
             await self._check_db_is_empty(connection)
-            await self._check_no_extra_tables_in_target(connection)
 
-            await self._create_schemas(connection)
+            await self._prepare_schemas(connection)
             await self._create_extensions(connection)
             await self._create_objects_from_ddl(connection)
             self._make_filtered_toc_list()

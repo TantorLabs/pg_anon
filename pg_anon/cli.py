@@ -421,7 +421,7 @@ def restore_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--clean-db",
         action="store_true",
-        help="""Cleans the database objects before restoring (if they exist in the dump). Mutually exclusive with "--drop-db".""",
+        help="""Replace objects from the dump and keep existing schemas. Mutually exclusive with "--drop-db".""",
     )
     group.add_argument(
         "--drop-db",

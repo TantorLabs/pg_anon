@@ -5,7 +5,6 @@ from tests.infrastructure.sizes import SMALL
 
 from .conftest import input_dict, output_path
 from pg_anon.common.enums import ResultCode
-from pg_anon.common.errors import ErrorCode
 
 
 async def _init_env(fixtures, pg_anon_runner, db_name, rows):
@@ -68,7 +67,7 @@ async def test_clean_db_replaces_existing_data(
     )
 
 
-async def test_clean_db_fails_when_target_has_extra_tables(
+async def test_clean_db_preserves_an_independent_schema(
     source_db,
     target_db,
     db_manager,
@@ -81,9 +80,12 @@ async def test_clean_db_fails_when_target_has_extra_tables(
     await _init_env(fixtures, pg_anon_runner, source_db, SMALL)
     await _dump(pg_anon_runner, db_params, source_db, out)
 
-    await _init_env(fixtures, pg_anon_runner, target_db, SMALL)
+    await _init_env(fixtures, pg_anon_runner, target_db, SMALL * 2)
     await fixtures.build_billing(target_db, customers=SMALL)
+    snapshot = "SELECT 'billing.customer'::regclass::oid, count(*) FROM billing.customer"
+    before = await db_manager.fetch(target_db, snapshot)
 
     res = await _restore_clean(pg_anon_runner, db_params, target_db, out)
-    assert res.result_code == ResultCode.FAIL
-    assert res.exception.code == ErrorCode.TARGET_HAS_EXTRA_TABLES
+    assert res.result_code == ResultCode.DONE, res.error_message
+    assert await db_manager.fetch(target_db, snapshot) == before
+    assert await check_rows_count(db_manager, target_db, [["hr", "employee", SMALL]])

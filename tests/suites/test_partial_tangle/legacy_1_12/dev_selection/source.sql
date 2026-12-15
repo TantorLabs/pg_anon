@@ -1,0 +1,14 @@
+CREATE SCHEMA demo;
+CREATE SEQUENCE demo.counter;
+CREATE TABLE demo.masking_check(id integer DEFAULT nextval('demo.counter') PRIMARY KEY, payload text);
+ALTER SEQUENCE demo.counter OWNED BY demo.masking_check.id;
+CREATE INDEX demo_idx ON demo.masking_check(payload);
+INSERT INTO demo.masking_check(payload) VALUES ('one'),('two');
+CREATE VIEW demo.report AS SELECT id FROM demo.masking_check;
+CREATE SEQUENCE demo.counter_history;
+CREATE TABLE demo.masking_check_history(id integer DEFAULT nextval('demo.counter_history') PRIMARY KEY, payload text);
+ALTER SEQUENCE demo.counter_history OWNED BY demo.masking_check_history.id;
+CREATE INDEX demo_idx_history ON demo.masking_check_history(payload);
+INSERT INTO demo.masking_check_history VALUES (40,'archive');
+SELECT setval('demo.counter_history',40);
+CREATE VIEW demo.report_history AS SELECT id FROM demo.masking_check_history;
