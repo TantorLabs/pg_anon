@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+
 import pytest
 
 from .helpers import assert_one_problem, position
@@ -151,11 +153,17 @@ def test_not_a_literal_points_to_the_value(run_check, write_dict, text, column):
     assert (problems[0]["path"], problems[0]["line"], problems[0]["column"]) == (None, 1, column)
 
 
-def test_too_deep_expression_is_reported_as_a_problem(run_check, write_dict):
-    name = write_dict("d.py", '{"skip_rules": [' + "+".join(["1"] * 100000) + "]}")
+def test_too_deep_expression_is_reported_as_a_problem(run_check, write_dict, monkeypatch):
+    def raise_recursion_error(*_args: object, **_kwargs: object) -> None:
+        raise RecursionError
+
+    name = write_dict("d.py", '{"skip_rules": [1 + 1]}')
+    with monkeypatch.context() as patch:
+        patch.setattr(ast, "parse", raise_recursion_error)
+        result = run_check(name)
 
     assert_one_problem(
-        run_check(name),
+        result,
         None,
         error="The file is not a Python literal: the expression is too deep.",
         line=1,
