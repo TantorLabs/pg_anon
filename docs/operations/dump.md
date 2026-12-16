@@ -1,5 +1,5 @@
 # Dump
-> [🏠 Home](../../README.md#-operations) | [🔍 Scan](scan.md) | [📂 Restore](restore.md) | [🛠️ Debugging](../debugging.md) | [🛡️ Security](../security.md) | [🔐 Sensitive Dictionary](../dicts/sens-dict-schema.md) | [📑 Tables Dictionary](../dicts/tables-dictionary.md)
+> [🏠 Home](../../README.md#-operations) | [🔍 Scan](scan.md) | [📂 Restore](restore.md) | [📖 Dict Check](dict.md) | [🛠️ Debugging](../debugging.md) | [🛡️ Security](../security.md) | [🔐 Sensitive Dictionary](../dicts/sens-dict-schema.md) | [📑 Tables Dictionary](../dicts/tables-dictionary.md)
 
 ## Overview
 
@@ -12,6 +12,20 @@ This mode creates a masked backup using rules from the [sensitive dictionary](..
 ## Prerequisites
 - The `anon_funcs` schema with masking functions must already exist. See [init mode](init.md).
 - A sensitive dictionary containing data about database fields and their masking rules must be prepared beforehand. See [create-dict (scan) mode](scan.md).
+
+---
+
+## Dump files
+
+| Mode | Writes |
+|---|---|
+| `dump` | Structure files and data files |
+| `sync-struct-dump` | Structure files: `pre_data.backup`, `post_data.backup`, `structure.json` |
+| `sync-data-dump` | Data files: `metadata.json`, `dumped_tables.py`, `*.bin.gz` |
+
+`structure.json` describes the structure of the dump, and `metadata.json` describes its data. Do not edit these files
+by hand. `dumped_tables.py` lists the tables with data, and you can use it as a
+[tables dictionary](../dicts/tables-dictionary.md).
 
 ---
 
@@ -91,6 +105,16 @@ Partial dumps use a tables dictionary containing a list of tables.
 This dictionary can act as either a whitelist or a blacklist.
 See [tables dictionary](../dicts/tables-dictionary.md).
 
+- Partitions follow their partitioned table. For tables with `INHERITS`, the whitelist and the blacklist work in
+  different ways. See [Parent and child tables](../dicts/tables-dictionary.md#parent-and-child-tables).
+- Views, materialized views and sequences that depend on a left-out table are left out too. Other objects that
+  depend on it, such as functions, types and foreign keys of other tables, stay in the dump files, but restore does
+  not create them. See [Partial dump](../security.md#partial-dump) in Security.
+- If a kept table needs a left-out table, for example as a column type, the dump stops with the error
+  `EXCLUDED_TABLE_DEPENDENCY` before `pg_dump` starts: such a dump cannot be restored. Leave out the dependent table
+  too, or keep the table it needs. `sync-data-dump` has no structure, so it does not check this.
+- A long list of left-out tables can go over the system limits: see [Limits](#limits).
+
 ### Run example
 #### Dump only need tables (whitelist)
 ```commandline
@@ -151,7 +175,7 @@ no structure and no data in the dump.
   structure.
 
 If a table that stays in the dump uses a type from an excluded schema, or is a partition or a child of a table
-there, the dump stops with an error. Exclude these tables too, or keep the schema. `sync-data-dump` has no
+there, the dump stops with the error `EXCLUDED_SCHEMA_DEPENDENCY`. Exclude these tables too, or keep the schema. `sync-data-dump` has no
 structure, so it does not check this.
 
 ### Run example
@@ -174,6 +198,47 @@ pg_anon dump \
 | [Schema options](#exclude-schemas) | Schemas, with structure and data |
 | [Tables dictionary](../dicts/tables-dictionary.md) | Tables, with structure and data |
 | `dictionary_exclude` in the [sensitive dictionary](../dicts/sens-dict-schema.md) | Data of tables. The structure stays |
+
+---
+
+## Checks of the dictionaries
+
+The dump checks its dictionaries twice:
+
+- **Before it connects to the database**, it checks the files. A wrong dictionary stops the dump. To check files
+  without a database, use [`pg_anon dict check`](dict.md).
+- **After it reads the structure**, the dump (and `sync-data-dump`) writes warnings about rules of the sensitive
+  dictionary that do nothing. The dump does not stop. The rules are checked against all tables of the database, not
+  only the dumped ones, so you can get a warning about a table that is not in this dump. This is fine if the same
+  dictionary serves other runs.
+
+| Warning                                   | What to do                                                                                                                                                        |
+|-------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| A rule matches no table                   | No table has this name, so the rule does nothing. The same is true for a rule of `dictionary_exclude`. Names are case-sensitive: `"Users"` does not match `users` |
+| A field of a rule is not in the table     | The table has no such column. Fix the field name                                                                                                                  |
+| A `dictionary_exclude` rule has no effect | Every table of this rule also has a rule in `dictionary`, so its data is dumped, masked. For a partitioned table, look at its partitions                          |
+| No rule has functions in `fields`         | The data is dumped as is. Add functions to the rules, if you need masking                                                                                         |
+| The whitelist is empty                    | `--partial-tables-dict-file` has `{"tables": []}`: all tables are dumped                                                                                          |
+
+---
+
+## Limits
+
+These limits apply to `dump` and `sync-struct-dump`: they run `pg_dump`.
+
+**Number of left-out tables.** `pg_anon` passes each left-out table to `pg_dump` as a command-line argument. The
+command line has a system limit in bytes: on Linux it is one quarter of the stack size (`ulimit -s`). With the default
+stack size of 8 MB, about 45 thousand left-out tables with short names fit, and fewer with long names. If the list
+is too long, the dump stops before `pg_dump` starts with the error `TOO_MANY_EXCLUDED_TABLES`. What to do:
+
+- leave out whole schemas with [schema options](#exclude-schemas) instead of many tables;
+- raise the stack size, for example `ulimit -s 65536` in the shell that runs `pg_anon`.
+
+**Locks.** `pg_dump` locks every table of the dump in one transaction. The server has
+`max_locks_per_transaction * (max_connections + max_prepared_transactions)` lock slots for all sessions. If there are
+not enough slots, the dump stops with the error `MAX_LOCKS_EXCEEDED`. Raise `max_locks_per_transaction` in
+`postgresql.conf` and restart the server: for example, with `max_connections = 100`, the value 256 is enough for
+20 thousand tables.
 
 ---
 
@@ -211,9 +276,9 @@ pg_anon dump \
 
 | Option                               | Required | Description                                                                                                                                                                                                                                          |
 |--------------------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--prepared-sens-dict-file`          | Yes      | Input file or file list contains [sensitive dictionary](../dicts/sens-dict-schema.md), which was generated by the [create-dict (scan) mode](scan.md) or created manually. In rules collision case, priority has rules in last file from the list.    |
-| `--partial-tables-dict-file`         | No       | Input file or file list contains [tables dictionary](../dicts/tables-dictionary.md) for include specific tables in the dump. All tables **not listed** in these files will be excluded. These files must be prepared manually (acts as a whitelist). |
-| `--partial-tables-exclude-dict-file` | No       | Input file or file list contains [tables dictionary](../dicts/tables-dictionary.md) for exclude specific tables from the dump. All tables **listed** in these files will be excluded. These files must be prepared manually (acts as a blacklist).   |
+| `--prepared-sens-dict-file`          | Yes      | Input file or comma-separated file list contains [sensitive dictionary](../dicts/sens-dict-schema.md), which was generated by the [create-dict (scan) mode](scan.md) or created manually. If several files are given, the rules of a later file have priority.    |
+| `--partial-tables-dict-file`         | No       | Input file or comma-separated file list contains [tables dictionary](../dicts/tables-dictionary.md) for include specific tables in the dump. All tables **not listed** in these files will be excluded. These files must be prepared manually (acts as a whitelist). With several files, the order of files does not matter: the tables of all files count. |
+| `--partial-tables-exclude-dict-file` | No       | Input file or comma-separated file list contains [tables dictionary](../dicts/tables-dictionary.md) for exclude specific tables from the dump. All tables **listed** in these files will be excluded. These files must be prepared manually (acts as a blacklist). With several files, the order of files does not matter: the tables of all files count. |
 | `--schema-name`                      | No       | One schema name or a comma-separated list to keep in the dump. Other schemas are left out. See [Exclude schemas](#exclude-schemas). |
 | `--schema-mask`                      | No       | One regular expression or a comma-separated list to select the schemas to keep in the dump. See [Exclude schemas](#exclude-schemas). |
 | `--exclude-schema-name`              | No       | One schema name or a comma-separated list to leave out of the dump. See [Exclude schemas](#exclude-schemas). |

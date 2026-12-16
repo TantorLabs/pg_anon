@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 OBJECTS_DB = "pg_anon_exclude_filters_objects"
 
+APP_TRIGGERS = {"audit_ddl.2", "audit_ddl$2", "audit_ddl-2"}
+
 # the dump quotes "Old Types" and leaves plain_types as is, so both forms of names are covered
 OBJECTS_DDL = """
 CREATE SCHEMA app;
@@ -28,6 +30,11 @@ CREATE TYPE "Old Types".tone AS ENUM ('red');
 CREATE SCHEMA plain_types;
 CREATE TYPE plain_types.size AS ENUM ('s');
 CREATE DOMAIN plain_types.positive AS int CHECK (VALUE > 0);
+
+CREATE FUNCTION app.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+CREATE EVENT TRIGGER "audit_ddl.2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
+CREATE EVENT TRIGGER "audit_ddl$2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
+CREATE EVENT TRIGGER "audit_ddl-2" ON ddl_command_end EXECUTE PROCEDURE app.on_ddl();
 
 CREATE SCHEMA audit;
 CREATE FUNCTION audit.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
@@ -62,7 +69,7 @@ async def user_types(db_manager, db_name: str) -> set[str]:
 async def test_partial_restore_skips_objects_of_excluded_schemas(
     objects_db, target_db, db_params, pg_anon_runner, db_manager
 ):
-    """A partial dump keeps types and domains in metadata, the restore must not create those of excluded schemas."""
+    """A partial dump keeps types and domains in the TOC, the restore must not create those of excluded schemas."""
     out = output_path("partial_objects")
     res = await dump(
         pg_anon_runner,
@@ -73,9 +80,10 @@ async def test_partial_restore_skips_objects_of_excluded_schemas(
         extra=[f"--partial-tables-exclude-dict-file={input_dict('exclude_skip_me.py')}"],
     )
     assert res.result_code == ResultCode.DONE
-    metadata = json.loads((Path(out) / "metadata.json").read_text())
-    assert any('"Old Types".tone' in ddl for ddl in metadata["partial_dump_types"])
-    assert any("plain_types.positive" in ddl for ddl in metadata["partial_dump_domains"])
+    for file_name in ("structure.json", "metadata.json"):
+        metadata = json.loads((Path(out) / file_name).read_text())
+        assert "partial_dump_types" not in metadata
+        assert "partial_dump_domains" not in metadata
 
     res = await restore(
         pg_anon_runner,
@@ -104,11 +112,12 @@ async def event_trigger_dump(pg_anon_runner, db_params, objects_db, name: str, o
     return out
 
 
-async def assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, options):
+async def assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, options):
     res = await restore(pg_anon_runner, db_params, target_db, in_dir=out, extra=options)
 
     assert res.result_code == ResultCode.DONE, f"restore failed: {res.error_message}"
-    assert not await db_manager.fetch(target_db, "SELECT evtname FROM pg_event_trigger")
+    triggers = await db_manager.fetch(target_db, "SELECT evtname FROM pg_event_trigger")
+    assert {row["evtname"] for row in triggers} == APP_TRIGGERS
     rows = await db_manager.fetch(target_db, "SELECT count(*) AS count FROM app.t")
     assert rows[0]["count"] == 2
 
@@ -121,13 +130,14 @@ async def test_event_trigger_of_schema_excluded_on_dump_is_left_out(
         pg_anon_runner, db_params, objects_db, "event_trigger", ["--exclude-schema-name=audit"]
     )
 
-    metadata = json.loads((Path(out) / "metadata.json").read_text())
+    metadata = json.loads((Path(out) / "structure.json").read_text())
     assert metadata["event_triggers"] == {
-        "audit_ddl": {"trigger_name": "audit_ddl", "function_schema": "audit", "is_excluded": True}
+        **{name: {"trigger_name": name, "function_schema": "app", "is_excluded": False} for name in APP_TRIGGERS},
+        "audit_ddl": {"trigger_name": "audit_ddl", "function_schema": "audit", "is_excluded": True},
     }
     assert metadata["excluded_event_triggers"] == ["audit_ddl"], "older versions read only this key"
 
-    await assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, [])
+    await assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, [])
 
 
 async def test_event_trigger_of_schema_excluded_on_restore_is_left_out(
@@ -135,11 +145,11 @@ async def test_event_trigger_of_schema_excluded_on_restore_is_left_out(
 ):
     out = await event_trigger_dump(pg_anon_runner, db_params, objects_db, "event_trigger_full", [])
 
-    metadata = json.loads((Path(out) / "metadata.json").read_text())
+    metadata = json.loads((Path(out) / "structure.json").read_text())
     assert metadata["event_triggers"]["audit_ddl"]["is_excluded"] is False
     assert "excluded_event_triggers" not in metadata
 
-    await assert_restored_without_event_trigger(
+    await assert_only_app_triggers_restored(
         pg_anon_runner, db_params, db_manager, target_db, out, ["--exclude-schema-name=audit"]
     )
 
@@ -151,9 +161,9 @@ async def test_old_dump_drops_event_triggers_by_the_old_key(
     out = await event_trigger_dump(
         pg_anon_runner, db_params, objects_db, "event_trigger_old", ["--exclude-schema-name=audit"]
     )
-    metadata_path = Path(out) / "metadata.json"
+    metadata_path = Path(out) / "structure.json"
     metadata = json.loads(metadata_path.read_text())
     del metadata["event_triggers"]
     metadata_path.write_text(json.dumps(metadata))
 
-    await assert_restored_without_event_trigger(pg_anon_runner, db_params, db_manager, target_db, out, [])
+    await assert_only_app_triggers_restored(pg_anon_runner, db_params, db_manager, target_db, out, [])

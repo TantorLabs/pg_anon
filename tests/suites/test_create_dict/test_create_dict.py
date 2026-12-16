@@ -153,6 +153,52 @@ async def test_create_dict_default_func_covers_all_sens_types(source_db, db_para
             assert "default" in func, f"rule {rule} did not use default func"
 
 
+async def test_create_dict_case_when_func_masks_data_in_dump(source_db, db_manager, db_params, pg_anon_runner):
+    sens_out = output_dict("case_when_func.json")
+    res = await PgAnonApp(
+        _options(db_params, source_db, meta_dicts=[input_dict("meta_case_when_func.py")], sens_out=sens_out)
+    ).run()
+    assert res.result_code == ResultCode.DONE
+    assert _has_rule(_load_json(sens_out), "hr", "employee", "phone")
+
+    out = output_path("case_when_func")
+    res = await pg_anon_runner.run(
+        "dump",
+        source_db,
+        [
+            f"--prepared-sens-dict-file={sens_out}",
+            f"--output-dir={out}",
+            f"--db-connections-per-process={db_params.db_connections_per_process}",
+            "--clear-output-dir",
+        ],
+    )
+    assert res.result_code == ResultCode.DONE
+
+    target = "pg_anon_create_dict_case_tgt"
+    await db_manager.create_db(target)
+    try:
+        res = await pg_anon_runner.run(
+            "restore",
+            target,
+            [
+                f"--db-connections-per-process={db_params.db_connections_per_process}",
+                f"--input-dir={out}",
+                "--drop-custom-check-constr",
+            ],
+        )
+        assert res.result_code == ResultCode.DONE
+
+        query = "SELECT id, phone FROM hr.employee ORDER BY id"
+        expected = [
+            (r["id"], None if r["phone"] is None else r["phone"][:2] + "0000000000" + r["phone"][-2:])
+            for r in await db_manager.fetch(source_db, query)
+        ]
+        assert any(phone is None for _, phone in expected), "fixture sanity: some phones must be NULL"
+        assert [(r["id"], r["phone"]) for r in await db_manager.fetch(target, query)] == expected
+    finally:
+        await db_manager.drop_db(target)
+
+
 async def test_create_dict_rescan_with_prepared_no_sens_skips_known_safe(source_db, db_params):
     sens_first = output_dict("rescan_first.json")
     no_sens_first = output_dict("rescan_no_sens_first.json")
@@ -222,75 +268,6 @@ async def test_create_dict_fails_on_non_existent_scan_func(source_db, db_params)
         )
     ).run()
     assert res.result_code == ResultCode.FAIL
-
-
-async def test_create_dict_then_dump_then_restore_pipeline(
-    pipeline_source_db,
-    target_db,
-    db_manager,
-    db_params,
-    pg_anon_runner,
-):
-    sens_out = output_dict("pipe_sens.json")
-    no_sens_out = output_dict("pipe_no_sens.json")
-
-    res = await PgAnonApp(
-        _options(
-            db_params,
-            pipeline_source_db,
-            meta_dicts=[input_dict("meta_pipeline.py")],
-            sens_out=sens_out,
-            no_sens_out=no_sens_out,
-        )
-    ).run()
-    assert res.result_code == ResultCode.DONE
-    assert Path(sens_out).exists()
-
-    out = output_path("pipeline_dump")
-    res = await pg_anon_runner.run(
-        "dump",
-        pipeline_source_db,
-        [
-            f"--prepared-sens-dict-file={sens_out}",
-            f"--output-dir={out}",
-            f"--db-connections-per-process={db_params.db_connections_per_process}",
-            "--clear-output-dir",
-        ],
-    )
-    assert res.result_code == ResultCode.DONE, "dump must accept create-dict output"
-
-    res = await pg_anon_runner.run(
-        "restore",
-        target_db,
-        [
-            f"--db-connections-per-process={db_params.db_connections_per_process}",
-            f"--input-dir={out}",
-            "--drop-custom-check-constr",
-        ],
-    )
-    assert res.result_code == ResultCode.DONE, "restore must accept produced dump"
-
-    src_sal = await db_manager.fetch(pipeline_source_db, "SELECT id, salary FROM hr.employee ORDER BY id")
-    tgt_sal = await db_manager.fetch(target_db, "SELECT id, salary FROM hr.employee ORDER BY id")
-    src_pairs = [(r["id"], r["salary"]) for r in src_sal]
-    tgt_pairs = [(r["id"], r["salary"]) for r in tgt_sal]
-    assert len(src_pairs) == len(tgt_pairs) > 0, "row count must match"
-    differing = sum(1 for a, b in zip(src_pairs, tgt_pairs, strict=True) if a[1] != b[1])
-    assert differing > 0, "salary has an anon rule (noise) — at least one row's value must differ"
-
-    src_dept = await db_manager.fetch(pipeline_source_db, "SELECT id, name FROM hr.department ORDER BY id")
-    tgt_dept = await db_manager.fetch(target_db, "SELECT id, name FROM hr.department ORDER BY id")
-    assert [dict(r) for r in src_dept] == [dict(r) for r in tgt_dept], (
-        "hr.department.name has no anon rule and must round-trip unchanged"
-    )
-
-    src_email = await db_manager.fetch(
-        pipeline_source_db, "SELECT id, email::text AS email FROM hr.employee ORDER BY id"
-    )
-    tgt_email = await db_manager.fetch(target_db, "SELECT id, email::text AS email FROM hr.employee ORDER BY id")
-    assert [dict(r) for r in src_email] == [dict(r) for r in tgt_email], (
-        "hr.employee.email has no anon rule and must round-trip"
-    )
 
 
 async def test_create_dict_rescan_with_both_prepared_dicts_is_stable(source_db, db_params):

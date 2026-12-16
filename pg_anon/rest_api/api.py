@@ -19,12 +19,15 @@ from pg_anon.common.dto import ConnectionParams
 from pg_anon.common.enums import AnonMode
 from pg_anon.common.errors import ErrorCode, PgAnonError
 from pg_anon.common.utils import get_folder_size
+from pg_anon.dicts.problems import DictError
+from pg_anon.dicts.reader import check_sources
 from pg_anon.rest_api.callbacks import dump_callback, restore_callback, scan_callback
 from pg_anon.rest_api.dependencies import date_range_filter, get_operation_run_dir
 from pg_anon.rest_api.enums import DumpMode, ResponseStatus, RestoreMode, ScanMode
 from pg_anon.rest_api.logging_context import setup_rest_api_logging
 from pg_anon.rest_api.pydantic_models import (
     DbConnectionParams,
+    DictCheckRequest,
     DumpRequest,
     DumpType,
     ErrorResponse,
@@ -45,7 +48,7 @@ from pg_anon.rest_api.pydantic_models import (
 from pg_anon.rest_api.runners.direct import ViewFieldsRunner
 from pg_anon.rest_api.runners.direct.preview import PreviewRunner
 from pg_anon.rest_api.runners.direct.view_data import ViewDataRunner
-from pg_anon.rest_api.utils import delete_folder, read_json_file, read_logs_from_tail
+from pg_anon.rest_api.utils import content_sources, delete_folder, error_details, read_json_file, read_logs_from_tail
 
 setup_rest_api_logging()
 
@@ -57,7 +60,7 @@ async def pganon_error_handler(request: Request, exc: PgAnonError) -> JSONRespon
     """Handle PgAnonError exceptions and return a 400 JSON response."""
     return JSONResponse(
         status_code=400,
-        content=jsonable_encoder(ErrorResponse(error_code=exc.code, message=exc.message)),
+        content=jsonable_encoder(ErrorResponse(error_code=exc.code, message=exc.message, details=error_details(exc))),
     )
 
 
@@ -107,6 +110,25 @@ async def db_connection_check(request: DbConnectionParams) -> JSONResponse:
                 ErrorResponse(error_code=ErrorCode.DB_CONNECTION_FAILED, message="Connection is unreachable")
             ),
         )
+    return JSONResponse(status_code=200, content={"status": "ok"})
+
+
+@app.post(
+    "/api/stateless/dict/check",
+    tags=["Stateless"],
+    summary="Check dictionaries without a database",
+    description="Check each dictionary on its own. The kind of each dictionary is found by its sections.",
+    status_code=200,
+    responses={
+        "400": {"model": ErrorResponse},
+        "500": {"model": ErrorResponse},
+    },
+)
+async def dict_check(request: DictCheckRequest) -> JSONResponse:
+    """Check dictionaries and return all their problems."""
+    problems = check_sources(content_sources(request.dict_contents))
+    if problems:
+        raise DictError(problems)
     return JSONResponse(status_code=200, content={"status": "ok"})
 
 

@@ -10,7 +10,7 @@ from pg_anon import PgAnonApp
 from pg_anon.cli import build_run_options
 from pg_anon.common.db_utils import get_scan_fields_list
 from pg_anon.common.errors import PgAnonError
-from pg_anon.common.utils import get_dict_rule_for_table
+from pg_anon.dicts.rules import rule_matches
 from pg_anon.modes.view_fields import ViewFieldsMode
 
 
@@ -35,12 +35,9 @@ def _count_sens_vs_plain(executor: ViewFieldsMode) -> tuple[int, int]:
     sens = plain = 0
     for field in executor.fields or []:
         if field.rule != "---":
-            rule = get_dict_rule_for_table(
-                dictionary_rules=executor.context.prepared_dictionary_obj["dictionary"],
-                schema=field.nspname,
-                table=field.relname,
-            )
-            if rule and (field.column_name in rule.get("fields", {}) or rule.get("raw_sql")):
+            rules = executor.context.sens_dict.rules
+            rule = next((rule for rule in rules if rule_matches(rule, field.nspname, field.relname)), None)
+            if rule and field.column_name in rule.get("fields", {}):
                 sens += 1
         else:
             plain += 1
@@ -60,6 +57,16 @@ async def test_view_fields_returns_every_scannable_field_minus_excluded(source_d
     assert len(executor.table.rows) == scan_total - excluded
     sens, plain = _count_sens_vs_plain(executor)
     assert sens + plain == scan_total - excluded
+    assert executor.fields_cut_by_limits is False, "without --fields-count there is no limit"
+
+    customer_rules = {
+        field.column_name: field.rule
+        for field in executor.fields
+        if (field.nspname, field.relname) == ("billing", "customer")
+    }
+    assert customer_rules.pop("name") == "'anon'"
+    assert customer_rules, "fixture invariant: billing.customer has fields besides name"
+    assert set(customer_rules.values()) == {"---"}, "a rule masks only the fields it names"
 
 
 async def test_view_fields_filter_by_schema_name(source_db, db_params):
@@ -136,13 +143,6 @@ async def test_view_fields_filter_by_table_mask(source_db, db_params):
     assert all(re.search(mask, f.relname) for f in executor.fields)
 
 
-def test_fields_count_defaults_to_no_limit(db_params, source_db):
-    options = build_run_options(_options(db_params, source_db, input_dict("view_fields.py")))
-    assert options.fields_count is None
-    executor = ViewFieldsMode(PgAnonApp(options).context)
-    assert executor._output_fields_limit is None  # noqa: SLF001
-
-
 async def test_view_fields_respects_fields_count_limit(source_db, db_params):
     options = build_run_options(
         _options(
@@ -160,6 +160,47 @@ async def test_view_fields_respects_fields_count_limit(source_db, db_params):
     assert len(executor.fields) == 5
     assert len(executor.table.rows) == 5
     assert executor.fields_cut_by_limits is True
+
+
+def _in_hr_or_bill(schema: str, _table: str) -> bool:
+    return schema == "hr" or schema.startswith("bill")
+
+
+def _employee_or_payment(_schema: str, table: str) -> bool:
+    return table == "employee" or table.startswith("payment")
+
+
+@pytest.mark.parametrize(
+    ("filters", "allowed", "required"),
+    [
+        pytest.param(
+            ["--schema-name=hr", "--schema-mask=^bill"],
+            _in_hr_or_bill,
+            [lambda schema, _: schema == "hr", lambda schema, _: schema.startswith("bill")],
+            id="schema_name_or_mask",
+        ),
+        pytest.param(
+            ["--schema-name=hr", "--schema-mask=^bill", "--table-name=employee"],
+            lambda schema, table: _in_hr_or_bill(schema, table) and table == "employee",
+            [lambda schema, table: (schema, table) == ("hr", "employee")],
+            id="schema_name_or_mask_and_table_name",
+        ),
+        pytest.param(
+            ["--table-name=employee", "--table-mask=^payment"],
+            _employee_or_payment,
+            [lambda _, table: table == "employee", lambda _, table: table.startswith("payment")],
+            id="table_name_or_mask",
+        ),
+    ],
+)
+async def test_view_fields_filter_by_name_or_mask_of_one_part(source_db, db_params, filters, allowed, required):
+    options = build_run_options(_options(db_params, source_db, input_dict("view_fields.py"), filters))
+    executor = ViewFieldsMode(PgAnonApp(options).context)
+    await executor.run()
+
+    tables = {(field.nspname, field.relname) for field in executor.fields or []}
+    assert all(allowed(schema, table) for schema, table in tables)
+    assert all(any(found(schema, table) for schema, table in tables) for found in required)
 
 
 async def test_view_fields_count_limit_applies_after_sensitive_filter(source_db, db_params):

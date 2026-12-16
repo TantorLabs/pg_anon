@@ -12,11 +12,11 @@
         {
             "schema": "billing",
             "table":  "customer",
-            "raw_sql": "SELECT id, 'anon' AS name, email, tax_id, billing_address, metadata, created_at FROM billing.customer"
+            "fields": {"name": "'anon'"}
         },
         {
-            "schema_mask": "^audit$",
-            "table_mask":  "^login_attempt$",
+            "schema": "audit",
+            "table":  "login_attempt",
             "fields": {
                 "username":  "anon_funcs.digest(username, 'salt', 'md5')",
                 "client_ip": "'0.0.0.0'::inet"

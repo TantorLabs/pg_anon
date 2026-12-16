@@ -151,7 +151,11 @@ If you always use a single PostgreSQL version, the system pg_dump and pg_restore
 
 **Yes**. All dictionary-related parameters accept lists of files.
 
-At startup, pg_anon merges them into a single dictionary internally.
+At startup, pg_anon checks each file and reads the files of one option as one dictionary. If two files have a rule
+with the same target, the rule of the later file has priority; in the sensitive dictionary, rules for the same table
+are merged field by field.
+
+To check the files without a database, use [`pg_anon dict check`](operations/dict.md).
 
 This makes it easy to separate different groups of rules into different files and combine them as needed.
 This is especially helpful for the meta-dictionary, which contains many optional sections.
@@ -181,7 +185,7 @@ You must terminate all active sessions and run the restore operation again.
 ### 12. Difference between options `--drop-db` and `--clean-db` for restore mode
 
 - `--drop-db` - recreate target database using commands `DROP DATABASE` and `CREATE DATABASE`. After that running restore process on empty db.
-- `--clean-db` - Performs a restore similar to pg_restore --clean --if-exists. It creates missing tables from the backup in the target database. It also preserves extra tables that exist in the target DB and are not contained in the restoring backup. This option does not require an empty target database.  
+- `--clean-db` uses `pg_restore --clean --if-exists` to replace objects from the dump. It keeps existing schemas and allows extra tables. Check [dependencies and name conflicts](operations/restore.md#restore-into-an-existing-database) before you start.
 
 ---
 

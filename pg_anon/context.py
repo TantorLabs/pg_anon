@@ -1,27 +1,19 @@
 import logging
 import os
-import re
 from pathlib import Path
 
-from pg_anon.common.constants import (
-    LOGS_DIR_NAME,
-    LOGS_FILE_NAME,
-    SENS_PG_TYPES,
-    SERVER_SETTINGS,
-    TRANSACTIONS_SERVER_SETTINGS,
-)
+from pg_anon.common.constants import LOGS_DIR_NAME, LOGS_FILE_NAME, SERVER_SETTINGS, TRANSACTIONS_SERVER_SETTINGS
 from pg_anon.common.dto import ConnectionParams, RunOptions
 from pg_anon.common.enums import AnonMode, VerboseOptions
 from pg_anon.common.errors import ErrorCode, PgAnonError
-from pg_anon.common.utils import (
-    exception_handler,
-    filter_db_tables,
-    normalize_data_type,
-    read_dict_data_from_file,
-    read_yaml,
-    safe_compile,
-    split_constants_to_words_and_phrases,
-)
+from pg_anon.common.utils import exception_handler, filter_db_tables, read_yaml
+from pg_anon.dicts.kinds import DictKind
+from pg_anon.dicts.literal import ParsedDict
+from pg_anon.dicts.meta import make_scan_meta, merge_meta
+from pg_anon.dicts.no_sens import merge_no_sens
+from pg_anon.dicts.reader import dict_values, DictReader
+from pg_anon.dicts.sens import SensDict
+from pg_anon.dicts.tables import merge_tables
 from pg_anon.logger import get_logger, logger_add_file_handler, logger_set_log_level
 
 
@@ -35,8 +27,7 @@ class Context:
         self.pg_restore: str = options.pg_restore
         self.validate_limit = "LIMIT 100"
         self.meta_dictionary_obj: dict = {}
-        self.prepared_dictionary_obj: dict = {}
-        self.prepared_dictionary_contents: dict[str, str] = {}  # for dump process
+        self.sens_dict = SensDict()
         self.metadata: dict | None = None  # for restore process
         self.task_results: dict = {}  # for dump process (key is hash() of SQL query)
         self.total_rows = 0
@@ -50,6 +41,7 @@ class Context:
         self.white_listed_tables: set[tuple[str, str]] = set()
         self.extension_table_conditions: dict[tuple[str, str], str] = {}
         self.data_const_constants_min_length: int | None = None
+        self._dicts_read = False
         self.setup_logger()
 
         if not options.db_user_password:
@@ -71,187 +63,75 @@ class Context:
             ssl_ca_file=options.db_ssl_ca_file,
         )
 
-    def _check_meta_dict_types(self, meta_dict: dict) -> None:
-        """Check expected types in meta dict fields."""
-        if not (
-            isinstance(meta_dict["field"]["rules"], list)
-            and isinstance(meta_dict["field"]["constants"], list)
-            and isinstance(meta_dict["skip_rules"], list)
-            and isinstance(meta_dict["include_rules"], list)
-            and isinstance(meta_dict["data_regex"]["rules"], list)
-            and isinstance(meta_dict["data_const"]["constants"]["words"], set)
-            and isinstance(meta_dict["data_const"]["constants"]["phrases"], set)
-            and isinstance(meta_dict["data_const"]["partial_constants"], set)
-            and isinstance(meta_dict["data_func"], dict)
-            and isinstance(meta_dict["data_sql_condition"], list)
-            and isinstance(meta_dict["sens_pg_types"], list)
-            and isinstance(meta_dict["funcs"], dict)
-            and isinstance(meta_dict["no_sens_dictionary"], list)
-        ):
-            raise PgAnonError(ErrorCode.INVALID_META_DICT, "Meta dict does not have expected types")
+    def read_dicts(self) -> None:
+        """Read and check all dictionaries of the mode at once; a repeated call does nothing."""
+        # PgAnonApp calls it before the connection; a mode run without the app (REST view modes) calls it itself
+        if self._dicts_read:
+            return
 
-    def _make_meta_dict(self, meta_dict_data: dict | None = None) -> dict:
-        """Make meta dict in expected format, from meta dict data."""
-        constants = (meta_dict_data or {}).get("data_const", {}).get("constants", [])
-        constants_words, constants_phrases = split_constants_to_words_and_phrases(constants)
+        if self.options.mode == AnonMode.CREATE_DICT:
+            self._read_create_dict_dicts()
+        elif self.options.mode in (AnonMode.DUMP, AnonMode.SYNC_DATA_DUMP, AnonMode.SYNC_STRUCT_DUMP):
+            self._read_dump_dicts()
+        elif self.options.mode in (AnonMode.RESTORE, AnonMode.SYNC_DATA_RESTORE, AnonMode.SYNC_STRUCT_RESTORE):
+            self._read_restore_dicts()
+        elif self.options.mode in (AnonMode.VIEW_FIELDS, AnonMode.VIEW_DATA):
+            self._read_view_dicts()
+        self._dicts_read = True
 
-        return {
-            "field": {
-                "rules": (meta_dict_data or {}).get("field", {}).get("rules", []),
-                "constants": (meta_dict_data or {}).get("field", {}).get("constants", []),
-            },
-            "skip_rules": (meta_dict_data or {}).get("skip_rules", []),
-            "include_rules": (meta_dict_data or {}).get("include_rules", []),
-            "data_regex": {
-                "rules": (meta_dict_data or {}).get("data_regex", {}).get("rules", []),
-            },
-            "data_const": {
-                "constants": {
-                    "words": constants_words,
-                    "phrases": constants_phrases,
-                },
-                "partial_constants": set((meta_dict_data or {}).get("data_const", {}).get("partial_constants", [])),
-            },
-            "data_func": (meta_dict_data or {}).get("data_func", {}),
-            "data_sql_condition": (meta_dict_data or {}).get("data_sql_condition", []),
-            "sens_pg_types": (meta_dict_data or {}).get("sens_pg_types", []),
-            "funcs": (meta_dict_data or {}).get("funcs", {}),
-            "no_sens_dictionary": (meta_dict_data or {}).get("no_sens_dictionary", []),
-        }
+    def _read_create_dict_dicts(self) -> None:
+        reader = DictReader()
+        meta_dicts = reader.read_files(DictKind.META, self.options.meta_dict_files)
+        sens_dicts = reader.read_files(DictKind.SENS, self.options.prepared_sens_dict_files)
+        no_sens_dicts = reader.read_files(DictKind.NO_SENS, self.options.prepared_no_sens_dict_files)
+        reader.raise_problems()
 
-    def _append_meta_dict(self, meta_dict: dict) -> None:  # noqa: C901, PLR0912
-        """Append meta dict to existing meta dict."""
-        self._check_meta_dict_types(meta_dict)
+        self._set_meta_dict(dict_values(meta_dicts), dict_values(no_sens_dicts))
+        self._set_prepared_dict(sens_dicts)
 
-        if meta_dict["field"]["rules"]:
-            self.meta_dictionary_obj["field"]["rules"].extend([safe_compile(v) for v in meta_dict["field"]["rules"]])
+    def _read_dump_dicts(self) -> None:
+        self._require_prepared_dict_files()
+        reader = DictReader()
+        sens_dicts = reader.read_files(DictKind.SENS, self.options.prepared_sens_dict_files)
+        include_dicts = reader.read_files(DictKind.TABLES, self.options.partial_tables_dict_files)
+        exclude_dicts = reader.read_files(DictKind.TABLES, self.options.partial_tables_exclude_dict_files)
+        reader.raise_problems()
 
-        if meta_dict["field"]["constants"]:
-            self.meta_dictionary_obj["field"]["constants"].extend(meta_dict["field"]["constants"])
+        self._set_prepared_dict(sens_dicts)
+        self._set_partial_tables_dicts(dict_values(include_dicts), dict_values(exclude_dicts))
 
-        if meta_dict["skip_rules"]:
-            self.meta_dictionary_obj["skip_rules"].extend(meta_dict["skip_rules"])
+    def _read_restore_dicts(self) -> None:
+        reader = DictReader()
+        include_dicts = reader.read_files(DictKind.TABLES, self.options.partial_tables_dict_files)
+        exclude_dicts = reader.read_files(DictKind.TABLES, self.options.partial_tables_exclude_dict_files)
+        reader.raise_problems()
 
-        if meta_dict["include_rules"]:
-            self.meta_dictionary_obj["include_rules"].extend(meta_dict["include_rules"])
+        self._set_partial_tables_dicts(dict_values(include_dicts), dict_values(exclude_dicts))
 
-        if meta_dict["data_regex"]["rules"]:
-            # re.DOTALL using for searching in text with \n
-            self.meta_dictionary_obj["data_regex"]["rules"].extend(
-                [safe_compile(v, re.DOTALL) for v in meta_dict["data_regex"]["rules"]]
-            )
+    def _read_view_dicts(self) -> None:
+        self._require_prepared_dict_files()
+        reader = DictReader()
+        sens_dicts = reader.read_files(DictKind.SENS, self.options.prepared_sens_dict_files)
+        reader.raise_problems()
 
-        if meta_dict["data_const"]["constants"]["words"]:
-            self.meta_dictionary_obj["data_const"]["constants"]["words"].update(
-                meta_dict["data_const"]["constants"]["words"]
-            )
-            self.data_const_constants_min_length = min(
-                map(len, self.meta_dictionary_obj["data_const"]["constants"]["words"])
-            )
+        self._set_prepared_dict(sens_dicts)
 
-        if meta_dict["data_const"]["constants"]["phrases"]:
-            self.meta_dictionary_obj["data_const"]["constants"]["phrases"].update(
-                meta_dict["data_const"]["constants"]["phrases"]
-            )
-
-        if meta_dict["data_const"]["partial_constants"]:
-            self.meta_dictionary_obj["data_const"]["partial_constants"].update(
-                [v.lower() for v in meta_dict["data_const"]["partial_constants"]]
-            )
-
-        if meta_dict["data_func"]:
-            normalized_data_func_rules = {
-                normalize_data_type(field_type): rules for field_type, rules in meta_dict["data_func"].items()
-            }
-            self.meta_dictionary_obj["data_func"].update(normalized_data_func_rules)
-
-        if meta_dict["data_sql_condition"]:
-            self.meta_dictionary_obj["data_sql_condition"].extend(meta_dict["data_sql_condition"])
-
-        if meta_dict["sens_pg_types"]:
-            self.meta_dictionary_obj["sens_pg_types"].extend(
-                [normalize_data_type(v) for v in meta_dict["sens_pg_types"]]
-            )
-
-        if meta_dict["funcs"]:
-            self.meta_dictionary_obj["funcs"].update({normalize_data_type(k): v for k, v in meta_dict["funcs"].items()})
-
-        if meta_dict["no_sens_dictionary"]:
-            self.meta_dictionary_obj["no_sens_dictionary"].extend(meta_dict["no_sens_dictionary"])
-
-    def read_meta_dict(self) -> None:
-        """Read and compile meta dictionary files into a single merged object."""
-        self.meta_dictionary_obj = self._make_meta_dict()
-        dict_files_list = list(self.options.meta_dict_files or [])
-
-        if self.options.prepared_no_sens_dict_files:
-            dict_files_list.extend(self.options.prepared_no_sens_dict_files)
-
-        for dict_file in dict_files_list:
-            dict_data = read_dict_data_from_file(Path.cwd() / dict_file)
-            if dict_data:
-                self._append_meta_dict(self._make_meta_dict(dict_data))
-
-        if not self.meta_dictionary_obj["sens_pg_types"]:
-            self.meta_dictionary_obj["sens_pg_types"] = list(SENS_PG_TYPES)
-
-    def read_prepared_dict(self, save_dict_file_name_for_each_rule: bool = False) -> None:
-        """Read prepared sensitive dictionary files into a merged object."""
+    def _require_prepared_dict_files(self) -> None:
         if not self.options.prepared_sens_dict_files:
             raise PgAnonError(ErrorCode.NO_DICT_FILES, "No prepared sens dict files specified")
 
-        self.prepared_dictionary_obj = {
-            "dictionary": [],
-            "dictionary_exclude": [],
-            "validate_tables": [],
-        }
-        self.prepared_dictionary_contents = {}
-        tmp_prepared_dict = {}
+    def _set_meta_dict(self, meta_dicts: list[dict], no_sens_dicts: list[dict]) -> None:
+        self.meta_dictionary_obj = make_scan_meta(merge_meta(meta_dicts), merge_no_sens(no_sens_dicts))
+        words = self.meta_dictionary_obj["data_const"]["constants"]["words"]
+        if words:
+            self.data_const_constants_min_length = min(map(len, words))
 
-        for dict_file in self.options.prepared_sens_dict_files:
-            dictionary_file_name = Path.cwd() / dict_file
-            dict_data = read_dict_data_from_file(dictionary_file_name)
-            self.prepared_dictionary_contents.update({str(dictionary_file_name): str(dict_data)})
+    def _set_prepared_dict(self, sens_dicts: list[ParsedDict]) -> None:
+        self.sens_dict = SensDict.from_parsed(sens_dicts)
 
-            if not dict_data:
-                continue
-
-            if dictionary_rules := dict_data.get("dictionary", []):
-                for dictionary_rule in dictionary_rules:
-                    rule_key = (
-                        dictionary_rule.get("schema"),
-                        dictionary_rule.get("schema_mask"),
-                        dictionary_rule.get("table"),
-                        dictionary_rule.get("table_mask"),
-                    )
-
-                    if save_dict_file_name_for_each_rule:
-                        dictionary_rule["dict_file_name"] = dict_file
-
-                    if rule_key not in tmp_prepared_dict:
-                        tmp_prepared_dict[rule_key] = dictionary_rule
-                    else:
-                        tmp_prepared_dict[rule_key]["fields"].update(dictionary_rule["fields"])
-                        tmp_prepared_dict[rule_key]["sql_condition"] = dictionary_rule.get(
-                            "sql_condition", tmp_prepared_dict[rule_key].get("sql_condition")
-                        )
-
-            self.prepared_dictionary_obj["dictionary_exclude"].extend(dict_data.get("dictionary_exclude", []))
-            self.prepared_dictionary_obj["validate_tables"].extend(dict_data.get("validate_tables", []))
-
-        self.prepared_dictionary_obj["dictionary"].extend(tmp_prepared_dict.values())
-
-    def read_partial_tables_dicts(self) -> None:
-        """Read partial table inclusion and exclusion dictionary files."""
-        if self.options.partial_tables_dict_files:
-            for dict_file in self.options.partial_tables_dict_files:
-                if dict_data := read_dict_data_from_file(Path.cwd() / dict_file):
-                    self.included_tables_rules.extend(dict_data.get("tables", []))
-
-        if self.options.partial_tables_exclude_dict_files:
-            for dict_file in self.options.partial_tables_exclude_dict_files:
-                if dict_data := read_dict_data_from_file(Path.cwd() / dict_file):
-                    self.excluded_tables_rules.extend(dict_data.get("tables", []))
+    def _set_partial_tables_dicts(self, include_dicts: list[dict], exclude_dicts: list[dict]) -> None:
+        self.included_tables_rules = merge_tables(include_dicts)
+        self.excluded_tables_rules = merge_tables(exclude_dicts)
 
     def set_postgres_version(self, pg_version: str) -> None:
         """Set the PostgreSQL version and resolve pg_dump/pg_restore paths from config."""
@@ -302,10 +182,17 @@ class Context:
         logger_set_log_level(log_level=log_level)
         self.logger = get_logger()
 
-    def set_tables_lists(self, tables: list[tuple[str, str]]) -> None:
+    def set_tables_lists(
+        self,
+        tables: list[tuple[str, str]],
+        ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+        partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+    ) -> None:
         """Filter and assign table lists based on inclusion and exclusion rules."""
         self.tables, self.black_listed_tables, self.white_listed_tables = filter_db_tables(
             tables=tables,
             white_list_rules=self.included_tables_rules,
             black_list_rules=self.excluded_tables_rules,
+            ancestors=ancestors,
+            partition_ancestors=partition_ancestors,
         )

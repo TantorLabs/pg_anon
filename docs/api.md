@@ -5,6 +5,7 @@
 | Operation Endpoints                                                                                   |
 |-------------------------------------------------------------------------------------------------------|
 | [Check DB connection](#check-db-connection)                                                           |
+| [Check dictionaries](#check-dictionaries)                                                             |
 | [Run create-dict (scan) operation](#run-create-dict-scan-operation)                                   |
 | [Display database fields with masking rules](#display-database-fields-with-masking-rules) |
 | [Display database schemas only for preview](#display-database-schemas-only-for-preview)               |
@@ -66,6 +67,58 @@ curl -X POST http://127.0.0.1:8000/api/stateless/check_db_connection \
 
 ---
 
+### Check dictionaries
+```http request
+POST /api/stateless/dict/check
+```
+
+#### Description
+Checks dictionaries without a database, the same way as [`pg_anon dict check`](operations/dict.md). Each dictionary
+is checked on its own, and its kind comes from its sections.
+
+#### 📦 Check dictionaries request body schema
+| Field         | Type                                             | Required | Description                          |
+|---------------|--------------------------------------------------|----------|--------------------------------------|
+| dict_contents | array of [DictionaryContent](#dictionarycontent) | Yes      | Dictionaries to check, at least one. |
+
+#### Example
+```shell
+curl -X POST http://127.0.0.1:8000/api/stateless/dict/check \
+-H "Content-Type: application/json" \
+-d '{
+  "dict_contents": [
+    {"name": "editor.py", "content": "{\"dictionary\": [{\"schema\": \"public\", \"table\": \"users\", \"feilds\": {\"email\": \"md5(email)\"}}]}"}
+  ]
+}'
+```
+
+Response `200`:
+```json
+{"status": "ok"}
+```
+
+Response `400`:
+```json
+{
+  "error_code": "INVALID_DICT_FILE",
+  "message": "Dictionaries have 1 error:\nERROR editor.py:1:56 dictionary[0].feilds: Unknown key \"feilds\". Allowed keys: \"schema\", \"table\", \"fields\", \"sql_condition\".",
+  "details": [
+    {"file": "editor.py", "path": ["dictionary", 0, "feilds"], "line": 1, "column": 56,
+     "error": "Unknown key \"feilds\". Allowed keys: \"schema\", \"table\", \"fields\", \"sql_condition\"."}
+  ]
+}
+```
+
+#### ✅ Responses
+| Status Code | Description                                     | Component                                   |
+|-------------|-------------------------------------------------|---------------------------------------------|
+| `200`       | No problems: `{"status": "ok"}`                 | -                                           |
+| `400`       | The dictionaries have problems                  | [ErrorResponse](#errorresponse)             |
+| `500`       | Internal Server Error                           | [ErrorResponse](#errorresponse)             |
+| `422`       | Validation Error, also an empty `dict_contents` | [HTTPValidationError](#httpvalidationerror) |
+
+---
+
 ### Run create-dict (scan) operation
 ```http request
 POST /api/stateless/scan
@@ -101,6 +154,7 @@ Runs pg_anon in [create-dict (scan) mode](operations/scan.md) in the background.
 | sens_dict_contents    | array of [dictionary content](#dictionarycontent) | No       | Contents of the [sensitive dictionary](dicts/sens-dict-schema.md). Used to improve scan performance.                                                         |
 | no_sens_dict_contents | array of [dictionary content](#dictionarycontent) | No       | Contents of the [non-sensitive dictionary](dicts/non-sens-dict-schema.md). Used to improve scan performance.                                                 |
 | need_no_sens_dict     | boolean                                           | No       | If `true`, generates a [non-sensitive dictionary](dicts/non-sens-dict-schema.md) and returns it in the `no_sens_dict_contents` field of the webhook payload. |
+| keep_unmatched_prepared_rules | boolean                                   | No       | If `true`, the result keeps all rules of `sens_dict_contents` as they are, also rules for tables and fields that the database does not have (for example, tables that you will create later). Default: `false`, such rules and fields are removed. |
 | conn_count            | integer                                           | No       | Number of concurrent database connections. Default: `4`.                                                                                                     |
 | log_level             | string                                            | No       | Log verbosity of the pg_anon run: `info`, `debug` or `error`. Default: `info`.                                                                                |
 | proc_conn_count       | integer                                           | No       | **Deprecated**, use `conn_count`. Still accepted; ignored when `conn_count` is also sent.                                                                     |
@@ -155,6 +209,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/scan \
 | ended                 | string                                   | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string                                   | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string                                   | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem)     | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON                                     | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 | sens_dict_content     | [dictionary content](#dictionarycontent) | No       | Resulting [Sensitive dictionary](dicts/sens-dict-schema.md). Returned only when the scan completes successfully. Used for dump operations or repeated scans.                                                                              |
 | no_sens_dict_content  | [dictionary content](#dictionarycontent) | No       | Resulting [Non-Sensitive dictionary](dicts/non-sens-dict-schema.md). Present only when the scan completes successfully **and** the original request specified `need_no_sens_dict = true`.                                                 |
@@ -473,6 +528,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/dump \
 | ended                 | string  | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string  | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string  | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem) | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON    | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 | size                  | integer | No       | Size of the dump in bytes.                                                                                                                                                                                                                |
 
@@ -526,8 +582,8 @@ Runs pg_anon in [restore mode](operations/restore.md) in the background.
 | pg_restore_path                      | string                                            | No       | Path to the `pg_restore` Postgres tool. Default: `/usr/bin/pg_restore`.                                                                                                                                                                                                                           |
 | pg_restore_options                   | string                                            | No       | Additional options passed to `pg_restore` as is, at your own risk. Example: `"--no-comments --no-table-access-method"`. See [Options for pg_restore](operations/restore.md#options-for-pg_restore).                                                                                                                                                                                  |
 | drop_custom_check_constr             | boolean                                           | No       | Drops all CHECK constraints that contain user-defined procedures to avoid performance degradation during data loading. Default: `false`.                                                                                                                                                          |
-| clean_db                             | boolean                                           | No       | Cleans existing database objects before restoring. Mutually exclusive with `drop_db`.                                                                                                                                                                                                             |
-| drop_db                              | boolean                                           | No       | Drops the target database before restoring. Mutually exclusive with `clean_db`.                                                                                                                                                                                                                   |
+| clean_db                             | boolean                                           | No       | Replaces objects from the dump and keeps existing schemas. Extra tables are allowed. See [restore risks](operations/restore.md#restore-into-an-existing-database). Mutually exclusive with `drop_db`. |
+| drop_db                              | boolean                                           | No       | Drops the target database before restoring. Not available in `sync-data-restore`. Mutually exclusive with `clean_db`.                                                                                                                                                                                                                   |
 | ignore_privileges                    | boolean                                           | No       | Ignore privileges from source db.                                                                                                                                                                                                                                                                 |
 | conn_count                           | integer                                           | No       | Number of concurrent database connections, also passed to `pg_restore` as `-j`. Default: `4`.                                                                                                                                            |
 | log_level                            | string                                            | No       | Log verbosity of the pg_anon run: `info`, `debug` or `error`. Default: `info`.                                                                                                                                                                                                                     |
@@ -582,6 +638,7 @@ curl -X POST http://127.0.0.1:8000/api/stateless/restore \
 | ended                 | string  | No       | Operation end timestamp in ISO8601 format (UTC+0). Present only for statuses `success` or `error`.                                                                                                                                        |
 | error                 | string  | No       | Error message. Present only when `status = error`.                                                                                                                                                                                        |
 | error_code            | string  | No       | Machine-readable error code for i18n mapping. Present only when `status = error`.                                                                                                                                                         |
+| error_details         | array of [DictProblem](#dictproblem) | No       | Problems of the input dictionaries, as `details` of [ErrorResponse](#errorresponse). Empty for other errors. |
 | run_options           | JSON    | No       | Snapshot of the operation's runtime options. Useful for analysis, debugging, and rerunning the operation. Present only when `status = success` or `error`.                                                                                |
 
 #### ✅ Responses
@@ -707,6 +764,57 @@ curl -X GET http://127.0.0.1:8000/operation/c6c98133-856f-46b3-ba9e-3a0092b8d9aa
 
 ---
 
+## Error codes
+Webhooks use the same codes in the `error_code` field.
+
+| Code | When |
+|---|---|
+| `NO_DICT_FILES` | No sensitive dictionary file is given. |
+| `INVALID_META_DICT` | The meta-dictionary has a wrong structure: an unknown section or key, a value of a wrong type, a missing key, a broken regular expression, two different rules for the same target. Only the meta-dictionary. |
+| `INVALID_DICT_FILE` | A dictionary file is not found, cannot be read or is not a Python literal; the sensitive, non-sensitive or tables dictionary has a wrong structure. |
+| `TABLE_EXCLUDED` | `view-data`: the dictionary leaves out the table. |
+| `TABLE_NOT_FOUND` | `view-data`: the table does not exist. |
+| `INVALID_LIMIT` | `view-data`, `view-fields`: the limit is not greater than zero. |
+| `INVALID_OFFSET` | `view-data`: the offset is less than zero. |
+| `DB_CONNECTION_FAILED` | The database cannot be reached. |
+| `DB_QUERY_FAILED` | A query to the database failed. |
+| `INSUFFICIENT_CONNECTIONS` | The server cannot give the needed number of connections. |
+| `INVALID_CONFIG` | The config file does not set the paths of `pg_dump` and `pg_restore`. |
+| `INVALID_FILE_FORMAT` | The config file is not a `.yml` or `.yaml` file. |
+| `INVALID_PATH` | A path is wrong or the file is not found. |
+| `PG_TOOLS_NOT_FOUND` | `pg_dump` or `pg_restore` is not found. |
+| `SCHEMA_NOT_INITIALIZED` | The `anon_funcs` schema does not exist: run the `init` mode first. |
+| `OUTPUT_DIR_NOT_EMPTY` | Dump: the output directory is not empty. |
+| `INVALID_OUTPUT_DIR` | Dump: the output directory cannot be used. |
+| `NO_OBJECTS_FOR_DUMP` | Dump: the lists and the dictionary leave no table with data. |
+| `DUMP_FAILED` | Dump: `pg_dump` or a data query failed. |
+| `CREDENTIALS_LEAK` | Dump: FDW user mapping credentials would go into the dump. See [Security](security.md#foreign-data-wrappers-fdw). |
+| `EXCLUDED_SCHEMA_DEPENDENCY` | Dump or restore: a kept table needs a type or a parent table from an excluded schema. |
+| `EXCLUDED_TABLE_DEPENDENCY` | Dump or restore: a kept table needs a left-out table, for example as a column type. |
+| `TOO_MANY_EXCLUDED_TABLES` | Dump: the list of left-out tables is too long for the `pg_dump` command line. See [Limits](operations/dump.md#limits). |
+| `MAX_LOCKS_EXCEEDED` | Dump: the server has not enough lock slots for all tables. See [Limits](operations/dump.md#limits). |
+| `INPUT_DIR_NOT_FOUND` | Restore: the input directory does not exist. |
+| `DUMP_VERSION_NOT_SUPPORTED` | Restore: the dump needs a newer `pg_anon`. |
+| `DUMP_STRUCTURE_NOT_FOUND` | Restore: the dump has no `structure.json`. |
+| `DUMP_DATA_NOT_FOUND` | Restore: the dump has no `metadata.json` or no data files. |
+| `DUMP_STRUCTURE_MISMATCH` | Restore: `pre_data.backup` and `structure.json` come from different dumps. |
+| `DUMP_DATA_TABLES_NOT_IN_STRUCTURE` | Restore: the dump has data of a table that its structure files do not create. |
+| `DB_NOT_EMPTY` | Restore: the target database is not empty. |
+| `TARGET_MISSING_TABLES` | Restore: the target has no table for some data of the dump. |
+| `VERSION_INCOMPATIBLE` | Restore: the target server or `pg_restore` is older than the source server or `pg_dump`. |
+| `RESTORE_FAILED` | Restore: `pg_restore`, a DDL command or data loading failed. |
+| `NO_TABLES_FOR_RESTORE` | Restore: the whitelist matches no table of the dump. |
+| `EXTENSION_ERROR` | Restore: an extension is not available or cannot be created. |
+| `ROW_COUNT_MISMATCH` | Restore: the number of loaded rows is not the same as in the dump. |
+| `NO_OBJECTS_FOR_SCAN` | Scan: there is no field to scan. The scan writes a warning and ends with success, so this code does not come as an error. |
+| `SCAN_FIELD_ERROR` | Scan: the scan of a field failed. |
+| `UNKNOWN_MODE` | The mode is unknown or not set. |
+| `OPERATION_FAILED` | The background operation stopped without a result. |
+| `INTERNAL_ERROR` | Any other error. |
+
+
+---
+
 # 📋 General schemas
 
 ## DbConnectionParams
@@ -771,9 +879,10 @@ curl -X GET http://127.0.0.1:8000/operation/c6c98133-856f-46b3-ba9e-3a0092b8d9aa
 | schema_name      | string       | Yes      | Schema name                                                             |
 | table_name       | string       | Yes      | Table name                                                              |
 | field_names      | array        | Yes      | Table field names. It needs for rendering table header                  |
-| total_rows_count | integer      | Yes      | Total rows count in table. It useful for pagination                     |
-| rows_before      | array        | Yes      | Source rows data "as is", without masking                               |
-| rows_after       | array        | Yes      | Masked rows, showing how the rules will work on the source data         |
+| total_rows_count | integer      | Yes      | Count of rows that the dump takes: `sql_condition` of the rule is applied, partitions in `dictionary_exclude` give no rows. Use it for pagination |
+| table_rows_count | integer      | Yes      | Count of all rows of the table. For a parent with `INHERITS` — only its own rows |
+| rows_before      | array        | Yes      | The rows of the page "as is", without masking. `rows_before[i]` and `rows_after[i]` are the same row |
+| rows_after       | array        | Yes      | The same rows masked, as the dump writes them                           |
 
 ## ViewFieldsResponse
 | Field     | Type                                    | Required | Description                                                          |
@@ -810,8 +919,8 @@ curl -X GET http://127.0.0.1:8000/operation/c6c98133-856f-46b3-ba9e-3a0092b8d9aa
 | Field        | Type                                                 | Required | Description                                                              |
 |--------------|------------------------------------------------------|----------|--------------------------------------------------------------------------|
 | table_name   | string                                               | Yes      | Table name                                                               |
-| is_sensitive | boolean                                              | Yes      | Whether the table matches the sensitive dictionary                       |
-| is_excluded  | boolean                                              | Yes      | Whether the table is excluded by `dictionary_exclude`                    |
+| is_sensitive | boolean                                              | Yes      | Whether the table has a masking rule, as in the dump                     |
+| is_excluded  | boolean                                              | Yes      | Whether the dump takes the table without data (`dictionary_exclude`)     |
 | fields       | array of [PreviewFieldContent](#previewfieldcontent)  | No       | List of fields with their types and sensitivity info                     |
 
 ## PreviewFieldContent
@@ -823,10 +932,28 @@ curl -X GET http://127.0.0.1:8000/operation/c6c98133-856f-46b3-ba9e-3a0092b8d9aa
 | rule         | string  | No       | Matched masking rule if field is sensitive       |
 
 ## ErrorResponse
-| Field      | Type   | Required | Description                                        |
-|------------|--------|----------|----------------------------------------------------|
-| error_code | string | Yes      | Machine-readable error code for i18n mapping.      |
-| message    | string | Yes      | Human-readable error message.                      |
+All methods answer `400` and `500` in this format.
+
+Methods that take dictionaries check them before they connect to the database, and a wrong dictionary gives `400` or an
+error webhook. The problems come in `details` (`error_details` in a webhook), and the files are named by `name` from
+the request.
+
+| Field      | Type                                 | Required | Description |
+|------------|--------------------------------------|----------|-------------|
+| error_code | string                               | Yes      | Machine-readable error code for i18n mapping. See [Error codes](#error-codes). For a dictionary error — the code of the first problem: `INVALID_META_DICT` or `INVALID_DICT_FILE`. |
+| message    | string                               | Yes      | Human-readable error message. |
+| details    | array of [DictProblem](#dictproblem) | Yes      | Problems of the input dictionaries, the same list as `pg_anon dict check --json` prints. An empty list for other errors. |
+
+Build your own error text from `details`, not from `message`: the fields of `details` stay the same between versions.
+
+## DictProblem
+| Field  | Type                       | Required | Description                                                                                       |
+|--------|----------------------------|----------|---------------------------------------------------------------------------------------------------|
+| file   | string                     | Yes      | `name` of the dictionary from the request.                                                         |
+| path   | array of strings and integers, or null | Yes | Keys and numbers from the root of the dictionary. `[]` — the whole dictionary; `null` — a syntax error. |
+| line   | integer or null            | Yes      | Line of the problem in `content`, from 1. `null` only if the file cannot be read.                   |
+| column | integer or null            | Yes      | Column of the problem in characters, from 1. `null` only if the file cannot be read.                |
+| error  | string                     | Yes      | What is wrong.                                                                                     |
 
 ## HTTPValidationError
 | Field  | Type   | Required | Description    |

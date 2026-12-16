@@ -107,7 +107,13 @@ NO_DATA_FILE_DB = "pg_anon_exclude_filters_no_data_file"
 
 # no foreign keys here: --clean-db cannot drop a referenced table before the table that refers to it
 NO_DATA_FILE_DDL = """
+CREATE SCHEMA refs_history;
+COMMENT ON SCHEMA refs_history IS 'archive';
+GRANT USAGE ON SCHEMA refs_history TO PUBLIC;
+CREATE TABLE refs_history.log (id int);
 CREATE SCHEMA refs;
+COMMENT ON SCHEMA refs IS 'source';
+GRANT USAGE ON SCHEMA refs TO PUBLIC;
 CREATE TABLE refs.excluded_parent (id int PRIMARY KEY);
 INSERT INTO refs.excluded_parent SELECT generate_series(1, 3);
 CREATE TABLE refs.events (id int, day int) PARTITION BY RANGE (day);
@@ -139,6 +145,7 @@ async def restore_twice(pg_anon_runner, db_params, db_manager, target_db, dump_d
     return await restore(pg_anon_runner, db_params, target_db, in_dir=dump_dir, extra=["--clean-db"])
 
 
+@pytest.mark.min_pg(100000)
 async def test_clean_db_accepts_tables_without_data_file(
     no_data_file_dump, target_db, db_params, pg_anon_runner, db_manager
 ):
@@ -159,11 +166,98 @@ async def test_clean_db_accepts_tables_without_data_file(
     assert rows[0]["count"] == 1
 
 
-async def test_clean_db_still_reports_extra_tables(no_data_file_dump, target_db, db_params, pg_anon_runner, db_manager):
-    res = await restore_twice(
-        pg_anon_runner, db_params, db_manager, target_db, no_data_file_dump, "CREATE TABLE refs.extra (id int)"
+async def refs_snapshot(db_manager, target_db):
+    return await db_manager.fetch(
+        target_db,
+        """
+        SELECT oid, nspowner, nspacl::text, obj_description(oid, 'pg_namespace'),
+               'refs.extra'::regclass::oid, (SELECT id FROM refs.extra)
+        FROM pg_namespace WHERE nspname = 'refs'
+        """,
     )
 
-    assert res.result_code == ResultCode.FAIL
-    assert res.exception.code == ErrorCode.TARGET_HAS_EXTRA_TABLES
-    assert 'Target DB has 1 table(s) not present in the dump: "refs"."extra"' in str(res.exception)
+
+@pytest.mark.min_pg(100000)
+async def test_clean_db_preserves_existing_schema(no_data_file_dump, target_db, db_params, pg_anon_runner, db_manager):
+    await db_manager.execute(
+        target_db,
+        """
+        CREATE SCHEMA refs;
+        COMMENT ON SCHEMA refs IS 'local';
+        GRANT CREATE ON SCHEMA refs TO PUBLIC;
+        CREATE TABLE refs.extra (id int PRIMARY KEY);
+        INSERT INTO refs.extra VALUES (777);
+        """,
+    )
+    before = await refs_snapshot(db_manager, target_db)
+    res = await restore(pg_anon_runner, db_params, target_db, in_dir=no_data_file_dump, extra=["--clean-db"])
+    assert res.result_code == ResultCode.DONE, res.error_message
+    assert await refs_snapshot(db_manager, target_db) == before
+    created = await db_manager.fetch(
+        target_db,
+        """
+        SELECT obj_description(oid, 'pg_namespace'), privilege_type
+        FROM pg_namespace, aclexplode(nspacl)
+        WHERE nspname = 'refs_history' AND grantee = 0
+        """,
+    )
+    assert [tuple(row) for row in created] == [("archive", "USAGE")]
+    assert [tuple(row) for row in await db_manager.fetch(target_db, "TABLE refs.events")] == [(2, 150)]
+
+
+@pytest.mark.min_pg(100000)
+@pytest.mark.parametrize(
+    ("option", "expected_parent_rows"),
+    [("--partial-tables-exclude-dict-file", []), ("--partial-tables-dict-file", [99])],
+)
+async def test_clean_db_keeps_extra_table_with_a_list(
+    option, expected_parent_rows, no_data_file_dump, target_db, db_params, pg_anon_runner, db_manager
+):
+    res = await restore(pg_anon_runner, db_params, target_db, in_dir=no_data_file_dump)
+    assert res.result_code == ResultCode.DONE, f"restore failed: {res.error_message}"
+    await db_manager.execute(
+        target_db,
+        """
+        CREATE TABLE refs.extra (id int);
+        INSERT INTO refs.extra VALUES (777);
+        COMMENT ON SCHEMA refs IS 'local';
+        REVOKE USAGE ON SCHEMA refs FROM PUBLIC;
+        INSERT INTO refs.excluded_parent VALUES (99);
+        """,
+    )
+    before = await refs_snapshot(db_manager, target_db)
+
+    res = await restore(
+        pg_anon_runner,
+        db_params,
+        target_db,
+        in_dir=no_data_file_dump,
+        extra=["--clean-db", f"{option}={input_dict('list_refs_events_new.py')}"],
+    )
+
+    assert res.result_code == ResultCode.DONE, res.error_message
+    assert await refs_snapshot(db_manager, target_db) == before
+    rows = await db_manager.fetch(target_db, "TABLE refs.excluded_parent")
+    assert [row["id"] for row in rows] == expected_parent_rows
+
+
+@pytest.mark.min_pg(100000)
+async def test_clean_db_restores_only_selected_schema_structure(
+    no_data_file_dump, target_db, db_params, pg_anon_runner, db_manager
+):
+    await db_manager.execute(
+        target_db, "CREATE SCHEMA refs; CREATE TABLE refs.extra (id int); INSERT INTO refs.extra VALUES (777)"
+    )
+    before = await refs_snapshot(db_manager, target_db)
+    res = await restore(
+        pg_anon_runner,
+        db_params,
+        target_db,
+        in_dir=no_data_file_dump,
+        mode="sync-struct-restore",
+        extra=["--clean-db", "--schema-name=refs"],
+    )
+    assert res.result_code == ResultCode.DONE, res.error_message
+    assert await refs_snapshot(db_manager, target_db) == before
+    assert not await db_manager.fetch(target_db, "TABLE refs.events")
+    assert not await db_manager.fetch(target_db, "SELECT 1 FROM pg_namespace WHERE nspname = 'refs_history'")

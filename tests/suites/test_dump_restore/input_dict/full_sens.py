@@ -59,16 +59,9 @@
             "fields": {
                 "author_email": "(anon_funcs.digest(author_email::text, 'salt', 'md5') || '@anon.example')::citext"
             }
-        },
-        {
-            "schema_mask": "^quirks$",
-            "table_mask":  ".*",
-            "fields": {
-                "val": "'masked'"
-            }
         }
     ],
     "dictionary_exclude": [
-        {"schema": "analytics_archive"}
+        {"schema": "analytics_archive", "table_mask": "*"}
     ]
 }

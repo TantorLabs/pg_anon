@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+
+from asyncpg.exceptions import PostgresSyntaxError
 
 from .conftest import input_dict
 from pg_anon import PgAnonApp
@@ -39,8 +42,13 @@ async def test_view_data_print_hr_employee(source_db, db_params):
             ],
         )
     )
-    res = await PgAnonApp(options).run()
-    assert res.result_code == ResultCode.DONE
+    executor = ViewDataMode(PgAnonApp(options).context)
+    await executor.run()
+
+    email = executor.field_names.index("* email")
+    assert executor.data, "hr.employee must have rows to show"
+    assert {row[email] for row in executor.data} == {"redacted@example.com"}, "view-data must show masked values"
+    assert executor.table is not None
 
 
 async def test_view_data_json_has_uniform_row_length(source_db, db_params):
@@ -95,3 +103,43 @@ async def test_view_data_dict_without_matching_rule_still_shows_rows(source_db, 
     executor = ViewDataMode(PgAnonApp(options).context)
     await executor.run()
     assert len(executor.table.rows) > 0
+
+
+def _employee_options(db_params, source_db, tmp_path, condition: str | None, extra: list[str]) -> list[str]:
+    employee_rule = {"schema": "hr", "table": "employee", "fields": {"email": "'masked@example.com'"}}
+    if condition:
+        employee_rule["sql_condition"] = condition
+    dict_file = tmp_path / "sens_dict.py"
+    dict_file.write_text(repr({"dictionary": [employee_rule]}))
+    return _options(
+        db_params, source_db, str(dict_file), ["--schema-name=hr", "--table-name=employee", "--limit=100", *extra]
+    )
+
+
+async def test_view_data_shows_only_the_rows_of_the_dump(source_db, db_params, tmp_path, caplog):
+    condition = "id % 3 = 0"
+    rows = 16
+    for extra in ([], ["--json"]):
+        options = build_run_options(_employee_options(db_params, source_db, tmp_path, condition, extra))
+        executor = ViewDataMode(PgAnonApp(options).context)
+        with caplog.at_level(logging.INFO):
+            await executor.run()
+
+        if extra:
+            assert {len(values) for values in json.loads(executor.json).values()} == {rows}
+        else:
+            assert len(executor.table.rows) == rows
+        # the row counts are shown in the table, not written to the log
+        assert set(caplog.messages) == {
+            "-------------> Started view_data mode",
+            "<------------- Finished view_data mode",
+        }
+
+
+async def test_view_data_with_a_broken_condition_fails(source_db, db_params, tmp_path):
+    options = build_run_options(_employee_options(db_params, source_db, tmp_path, "nope =", []))
+
+    res = await PgAnonApp(options).run()
+
+    assert res.result_code == ResultCode.FAIL
+    assert isinstance(res.exception, PostgresSyntaxError)

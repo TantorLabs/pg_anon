@@ -1,7 +1,8 @@
 from pg_anon.common.enums import AnonMode
 from pg_anon.common.errors import ErrorCode, PgAnonError
+from pg_anon.dicts.kinds import DictKind
 from pg_anon.rest_api.enums import DumpMode
-from pg_anon.rest_api.pydantic_models import DumpRequest
+from pg_anon.rest_api.pydantic_models import DictionaryContent, DumpRequest
 from pg_anon.rest_api.runners.background import BaseRunner
 from pg_anon.rest_api.utils import write_dictionary_contents
 
@@ -27,6 +28,13 @@ class DumpRunner(BaseRunner):
             self.mode = AnonMode.SYNC_STRUCT_DUMP.value
         elif self.request.type == DumpMode.DATA:
             self.mode = AnonMode.SYNC_DATA_DUMP.value
+
+    def _request_dicts(self) -> list[tuple[DictKind, list[DictionaryContent] | None]]:
+        return [
+            (DictKind.SENS, self.request.sens_dict_contents),
+            (DictKind.TABLES, self.request.partial_tables_dict_contents),
+            (DictKind.TABLES, self.request.partial_tables_exclude_dict_contents),
+        ]
 
     def _prepare_dictionaries_cli_params(self) -> None:
         input_sens_dict_file_names = list(

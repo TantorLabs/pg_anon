@@ -25,17 +25,28 @@ def write_dict(tmp_path) -> Callable[[str | dict], str]:
     return _write
 
 
+def _mode_for_dicts(meta_files, no_sens_files, sens_files) -> AnonMode:
+    """Pick a mode that reads the given dictionaries: scan for meta, dump for sens, restore for tables only."""
+    if meta_files or no_sens_files:
+        return AnonMode.CREATE_DICT
+    if sens_files:
+        return AnonMode.DUMP
+    return AnonMode.RESTORE
+
+
 @pytest.fixture
 def make_context(tmp_path) -> Callable[..., Context]:
     def _make(
         *,
-        mode: AnonMode = AnonMode.DUMP,
+        mode: AnonMode | None = None,
         prepared_sens_dict_files: list[str] | None = None,
         meta_dict_files: list[str] | None = None,
         prepared_no_sens_dict_files: list[str] | None = None,
         partial_tables_dict_files: list[str] | None = None,
         partial_tables_exclude_dict_files: list[str] | None = None,
     ) -> Context:
+        if mode is None:
+            mode = _mode_for_dicts(meta_dict_files, prepared_no_sens_dict_files, prepared_sens_dict_files)
         options = RunOptions(
             pg_anon_version="test",
             internal_operation_id="dict-merge-unit",

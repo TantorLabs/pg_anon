@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from pg_anon.common.dto import PgAnonResult
 from pg_anon.common.errors import ErrorCode, PgAnonError
 from pg_anon.common.utils import get_folder_size
+from pg_anon.dicts.problems import DictError
 from pg_anon.rest_api.enums import ResponseStatus
 from pg_anon.rest_api.logging_context import operation_logging_context, webhook_logger
 from pg_anon.rest_api.pydantic_models import (
@@ -19,9 +20,17 @@ from pg_anon.rest_api.pydantic_models import (
     StatelessRunnerResponse,
 )
 from pg_anon.rest_api.runners.background import DumpRunner, InitRunner, RestoreRunner, ScanRunner
-from pg_anon.rest_api.utils import normalize_headers, read_dictionary_contents
+from pg_anon.rest_api.utils import error_details, normalize_headers, read_dictionary_contents
 
 logger = logging.getLogger(__name__)
+
+
+def _log_failure(operation: str, ex: Exception) -> None:
+    """Log a failed operation: a dictionary error as one record per problem, other errors with the traceback."""
+    if isinstance(ex, DictError):
+        ex.log_to(logger, f"{operation} failed")
+    else:
+        logger.error("%s failed with %s", operation, type(ex).__name__, exc_info=ex)
 
 
 def _raise_if_failed(result: PgAnonResult) -> None:
@@ -81,6 +90,8 @@ async def scan_callback(request: ScanRequest) -> None:
     ):
         logger.debug("Run scan callback")
         try:
+            # a wrong dictionary is reported before any connection to the database
+            scan_runner.check_dicts()
             logger.debug("Run init")
             init_runner = InitRunner(request)
             await init_runner.run()
@@ -113,13 +124,14 @@ async def scan_callback(request: ScanRequest) -> None:
             logger.debug("Complete main operation")
         except Exception as ex:
             logger.debug("SCAN completed - FAIL")
-            logger.exception("SCAN failed with %s", type(ex).__name__)
+            _log_failure("SCAN", ex)
             logger.debug("Send ERROR webhook")
 
             error_code = ex.code if isinstance(ex, PgAnonError) else ErrorCode.INTERNAL_ERROR
             scan_runner_params: dict = {
                 "error": str(ex),
                 "error_code": error_code,
+                "error_details": error_details(ex),
                 "internal_operation_id": scan_runner.internal_operation_id,
             }
             if result:
@@ -175,6 +187,8 @@ async def dump_callback(request: DumpRequest) -> None:
     ):
         logger.debug("Run dump callback")
         try:
+            # a wrong dictionary is reported before any connection to the database
+            dump_runner.check_dicts()
             logger.debug("Run init")
             init_runner = InitRunner(request)
             await init_runner.run()
@@ -201,12 +215,13 @@ async def dump_callback(request: DumpRequest) -> None:
             dump_size = get_folder_size(dump_runner.full_dump_path)
         except Exception as ex:
             logger.debug("DUMP completed - FAIL")
-            logger.exception("DUMP failed with %s", type(ex).__name__)
+            _log_failure("DUMP", ex)
 
             error_code = ex.code if isinstance(ex, PgAnonError) else ErrorCode.INTERNAL_ERROR
             dump_runner_params: dict = {
                 "error": str(ex),
                 "error_code": error_code,
+                "error_details": error_details(ex),
                 "internal_operation_id": dump_runner.internal_operation_id,
             }
             if result:
@@ -261,6 +276,8 @@ async def restore_callback(request: RestoreRequest) -> None:
     ):
         logger.debug("Run restore callback")
         try:
+            # a wrong dictionary is reported before any connection to the database
+            restore_runner.check_dicts()
             logger.info("Send RUN webhook")
             await send_webhook(
                 url=request.webhook_status_url,
@@ -282,13 +299,14 @@ async def restore_callback(request: RestoreRequest) -> None:
             logger.debug("RESTORE completed - OK")
         except Exception as ex:
             logger.debug("RESTORE completed - FAIL")
-            logger.exception("RESTORE failed with %s", type(ex).__name__)
+            _log_failure("RESTORE", ex)
             logger.debug("Send ERROR webhook")
 
             error_code = ex.code if isinstance(ex, PgAnonError) else ErrorCode.INTERNAL_ERROR
             restore_runner_params: dict = {
                 "error": str(ex),
                 "error_code": error_code,
+                "error_details": error_details(ex),
                 "internal_operation_id": restore_runner.internal_operation_id,
             }
             if result:

@@ -1,33 +1,16 @@
-from pg_anon.cli import build_run_options
-from pg_anon.common.db_utils import require_anon_utils_db_schema
-from pg_anon.context import Context
+from pg_anon.dicts.kinds import DictKind
 from pg_anon.modes.view_fields import ViewFieldsMode
-from pg_anon.rest_api.constants import BASE_TEMP_DIR
-from pg_anon.rest_api.pydantic_models import ViewFieldsContent, ViewFieldsRequest
+from pg_anon.rest_api.pydantic_models import DictionaryContent, ViewFieldsContent
+from pg_anon.rest_api.runners.direct.base import DirectRunner
 from pg_anon.rest_api.utils import write_dictionary_contents, write_orm_dict_content
 
 
-class ViewFieldsRunner:
-    def __init__(self, request: ViewFieldsRequest) -> None:
-        self.request = request
-        self.cli_params: list[str] = []
-        self._prepare_cli_params()
-        self._init_context()
-        self._init_executor()
-
-    def _prepare_db_credentials_cli_params(self) -> None:
-        self.cli_params.extend(
-            [
-                f"--db-host={self.request.db_connection_params.host}",
-                f"--db-port={self.request.db_connection_params.port}",
-                f"--db-user={self.request.db_connection_params.user_login}",
-                f"--db-user-password={self.request.db_connection_params.user_password}",
-                f"--db-name={self.request.db_connection_params.db_name}",
-            ]
-        )
+class ViewFieldsRunner(DirectRunner):
+    def _request_dicts(self) -> list[tuple[DictKind, list[DictionaryContent] | None]]:
+        return [(DictKind.SENS, self.request.sens_dict_contents)]
 
     def _prepare_dictionaries_cli_params(self) -> None:
-        self._input_sens_dict_file_names = write_dictionary_contents(self.request.sens_dict_contents, BASE_TEMP_DIR)
+        self._input_sens_dict_file_names = write_dictionary_contents(self.request.sens_dict_contents, self._temp_dir)
         self.cli_params.append(f"--prepared-sens-dict-file={','.join(self._input_sens_dict_file_names.keys())}")
 
     def _prepare_filters_cli_params(self) -> None:
@@ -58,7 +41,7 @@ class ViewFieldsRunner:
 
     def _prepare_orm_dict_cli_params(self) -> None:
         if self.request.orm_dict_content:
-            orm_dict_file_name = write_orm_dict_content(self.request.orm_dict_content, BASE_TEMP_DIR)
+            orm_dict_file_name = write_orm_dict_content(self.request.orm_dict_content, self._temp_dir)
             self.cli_params.append(f"--orm-dict-file={orm_dict_file_name}")
 
     def _prepare_limit_cli_params(self) -> None:
@@ -80,10 +63,6 @@ class ViewFieldsRunner:
         self._prepare_orm_dict_cli_params()
         self._prepare_limit_cli_params()
         self._prepare_json_cli_params()
-
-    def _init_context(self) -> None:
-        options = build_run_options(self.cli_params)
-        self.context = Context(options)
 
     def _init_executor(self) -> None:
         self._executor = ViewFieldsMode(self.context)
@@ -112,10 +91,6 @@ class ViewFieldsRunner:
 
         return result
 
-    async def run(self) -> list[ViewFieldsContent]:
-        """Execute the view-fields operation and return formatted content."""
-        await require_anon_utils_db_schema(
-            connection_params=self.context.connection_params, server_settings=self.context.server_settings
-        )
+    async def _run_executor(self) -> list[ViewFieldsContent]:
         await self._executor.run()
         return self._format_output()

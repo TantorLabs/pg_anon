@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-import ast
+import argparse
+import asyncio
 import concurrent.futures
 import decimal
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import traceback
@@ -29,9 +31,26 @@ from pg_anon.common.constants import (
     TRACEBACK_LINES_COUNT,
 )
 from pg_anon.common.errors import ErrorCode, PgAnonError
+from pg_anon.dicts.rules import find_exact_and_mask_rule, rule_matches
 from pg_anon.logger import get_logger
 
 logger = get_logger()
+
+
+def is_max_locks_error(stderr: str) -> bool:
+    """Tell if pg_dump failed because the server ran out of locks."""
+    return "max_locks_per_transaction" in stderr
+
+
+def parse_version(value: str | None) -> tuple[int, ...] | None:
+    """Turn a version like '1.12.0' into a tuple of numbers; None when it is not a plain version."""
+    if not value:
+        return None
+    match = re.match(r"^\d+(\.\d+)*", value.strip())
+    if not match:
+        return None
+    return tuple(int(part) for part in match.group(0).split("."))
+
 
 PARENS_PATTERN = re.compile(r"\([^\)]*\)")
 TYPE_PATTERN = re.compile(
@@ -101,6 +120,13 @@ def get_major_version(str_version: str) -> str:
     return re.findall(r"(\d+)", str_version)[0]
 
 
+def get_major_version_parts(str_version: str) -> tuple[int, ...]:
+    """Return the major version as numbers to compare: (9, 6) for 9.6.24, (15,) for 15.4."""
+    numbers = [int(number) for number in re.findall(r"\d+", str_version)]
+    # before PostgreSQL 10 the major version has two parts
+    return tuple(numbers[:2]) if numbers[0] < 10 else (numbers[0],)  # noqa: PLR2004
+
+
 def pretty_size(bytes_v: int) -> str:
     """Format a byte count as a human-readable size string."""
     if bytes_v < 1024:  # noqa: PLR2004
@@ -145,11 +171,14 @@ def to_json(obj, formatted: bool = False) -> str | bytes:  # noqa: ANN001
 
 
 def parse_comma_separated_list(value: str | None = None) -> list[str] | None:
-    """Parse a comma-separated string into a list of strings."""
+    """Parse a comma-separated list of files; spaces around the names and empty items are dropped."""
     if not value:
         return None
 
-    return list(value.split(","))
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("the list of files is empty")
+    return names
 
 
 def parse_pattern_list(value: str | None = None) -> list[str] | None:
@@ -176,43 +205,80 @@ def parse_pattern_list(value: str | None = None) -> list[str] | None:
     return [item for item in items if item]
 
 
-def get_dict_rule_for_table(dictionary_rules: list[dict], schema: str, table: str) -> dict | None:
-    """Find matching rules for a table in the prepared dictionary."""
-    result = None
+def _precision_steps(
+    table: tuple[str, str],
+    rules: list[dict],
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None,
+) -> list[tuple[dict | None, tuple[str, str]]]:
+    """List the rule of each step with its table: exact names on all levels, then masks on all levels."""
+    levels = [table, *(partition_ancestors or {}).get(table, [])]
+    exact_steps = []
+    mask_steps = []
+    for level in levels:
+        exact, masked = find_exact_and_mask_rule(level, rules)
+        exact_steps.append((exact, level))
+        mask_steps.append((masked, level))
+    return exact_steps + mask_steps
 
-    for rule in dictionary_rules:
-        schema_matched = False
-        table_matched = False
-        schema_mask_matched = False
-        table_mask_matched = False
 
-        if "schema" in rule and schema == rule["schema"]:
-            schema_matched = True
+def find_table_rule(
+    table: tuple[str, str],
+    rules: list[dict],
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+) -> tuple[dict, tuple[str, str]] | None:
+    """Find the most exact rule for a table or its partitioned tables; return it with the table it names."""
+    for rule, level in _precision_steps(table, rules, partition_ancestors):
+        if rule is not None:
+            return rule, level
+    return None
 
-        if "table" in rule and table == rule["table"]:
-            table_matched = True
 
-        if schema_matched and table_matched:
+def find_field_rule(
+    table: tuple[str, str],
+    field: str,
+    rules: list[dict],
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+) -> dict | None:
+    """Find the most exact rule of the table or its partitioned tables that names the field."""
+    for rule, _ in _precision_steps(table, rules, partition_ancestors):
+        if rule is not None and field in rule.get("fields", {}):
             return rule
+    return None
 
-        if "schema_mask" in rule and (
-            rule["schema_mask"] == "*" or re.search(safe_compile(rule["schema_mask"]), schema) is not None
-        ):
-            schema_mask_matched = True
 
-        if "table_mask" in rule and (
-            rule["table_mask"] == "*" or re.search(safe_compile(rule["table_mask"]), table) is not None
-        ):
-            table_mask_matched = True
+def resolve_table_rule(
+    table: tuple[str, str],
+    rules: list[dict],
+    excludes: list[dict] | None = None,
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+) -> tuple[dict | None, bool]:
+    """Find the rule of a table merged with the rules of its partitioned tables, and whether the table is excluded."""
+    found_rules = [rule for rule, _ in _precision_steps(table, rules, partition_ancestors)]
+    found_excludes = [rule for rule, _ in _precision_steps(table, excludes or [], partition_ancestors)]
+    for step in range(len(found_rules)):
+        if found_rules[step] is not None:
+            # this rule and the less precise rules after it are merged by fields
+            rules_to_merge = [rule for rule in found_rules[step:] if rule is not None]
+            return _merge_rules(rules_to_merge), False
+        if found_excludes[step] is not None:
+            return None, True
+    return None, False
 
-        if schema_mask_matched and table_matched:
-            result = rule
-        if schema_matched and table_mask_matched:
-            result = rule
-        if schema_mask_matched and table_mask_matched:
-            result = rule
 
-    return result
+def _merge_rules(rules: list[dict]) -> dict:
+    """Merge rules by fields: the first rule that names a field gives its function."""
+    if len(rules) == 1:
+        return rules[0]
+
+    merged = {key: value for key, value in rules[0].items() if key != "sql_condition"}
+    merged["fields"] = {}
+    for rule in rules:
+        for field, function in rule.get("fields", {}).items():
+            if field not in merged["fields"]:
+                merged["fields"][field] = function
+        if rule.get("sql_condition") and "sql_condition" not in merged:
+            merged["sql_condition"] = rule["sql_condition"]
+    return merged
 
 
 def validate_exists_mode(mode: str) -> bool:
@@ -245,6 +311,14 @@ def get_folder_size(folder_path: str | Path) -> int:
             total_size += future.result()
 
     return total_size
+
+
+def limit_threads_to_connections(db_connections: int) -> None:
+    """Give the event loop one thread per database connection for blocking work."""
+    # asyncpg reads and writes COPY files in this pool, and a connection waits for its chunk before the next one
+    asyncio.get_running_loop().set_default_executor(
+        concurrent.futures.ThreadPoolExecutor(max_workers=max(1, db_connections))
+    )
 
 
 def simple_slugify(value: str) -> str:
@@ -348,12 +422,26 @@ def exception_to_str(exc: Exception, limit: int = TRACEBACK_LINES_COUNT) -> str:
     return "".join(lines[-limit:])
 
 
+def table_matches_rules(
+    table: tuple[str, str],
+    rules: list[dict] | None,
+    ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+) -> bool:
+    """Check that the rules name the table or one of the given tables above it."""
+    if not rules:
+        return False
+    names = [table, *(ancestors or {}).get(table, [])]
+    return any(rule_matches(rule, *name) for name in names for rule in rules)
+
+
 def filter_db_tables(
     tables: list[tuple[str, str]],
     white_list_rules: list[dict] | None = None,
     black_list_rules: list[dict] | None = None,
+    ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
+    partition_ancestors: dict[tuple[str, str], list[tuple[str, str]]] | None = None,
 ) -> tuple[list[tuple[str, str]], set[tuple[str, str]], set[tuple[str, str]]]:
-    """Filter database tables by whitelist and blacklist rules."""
+    """Filter tables by the lists: a black list rule covers child tables, a white list rule covers only partitions."""
     filtered_tables: list[tuple[str, str]] = []
     black_listed_tables: set[tuple[str, str]] = set()
     white_listed_tables: set[tuple[str, str]] = set()
@@ -362,14 +450,14 @@ def filter_db_tables(
 
     for table_data in tables:
         # black list has the highest priority for pg_dump / pg_restore
-        if black_list_rules and get_dict_rule_for_table(black_list_rules, *table_data):
+        if table_matches_rules(table_data, black_list_rules, ancestors):
             # if table in black list, this table must be filtered out
             black_listed_tables.add(table_data)
             continue
 
         # white list has the second priority for pg_dump / pg_restore
         if white_list_rules:
-            if get_dict_rule_for_table(white_list_rules, *table_data):
+            if table_matches_rules(table_data, white_list_rules, partition_ancestors):
                 # if white list is using and table in white list, this table must not be filtered
                 white_listed_tables.add(table_data)
                 filtered_tables.append(table_data)
@@ -379,6 +467,64 @@ def filter_db_tables(
         filtered_tables.append(table_data)
 
     return filtered_tables, black_listed_tables, white_listed_tables
+
+
+def only_partition_ancestors(
+    ancestors: dict[tuple[str, str], list[tuple[str, str]]], partitioned: set[tuple[str, str]]
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Keep the ancestors of partitions only; PostgreSQL does not mix partitions and INHERITS in one tree."""
+    return {table: above for table, above in ancestors.items() if above and above[0] in partitioned}
+
+
+def log_rules_for_parent_tables(
+    rules: list[dict] | None,
+    tables: Iterable[tuple[str, str]],
+    ancestors: dict[tuple[str, str], list[tuple[str, str]]],
+    action: str,
+) -> None:
+    """Write a log line for each rule that covers child tables only because it matches a table above them."""
+    children: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for table in tables:
+        for ancestor in ancestors.get(table, []):
+            children.setdefault(ancestor, set()).add(table)
+
+    for rule in rules or []:
+        covered = {table for parent, below in children.items() if rule_matches(rule, *parent) for table in below}
+        count = sum(1 for table in covered if not rule_matches(rule, *table))
+        if count:
+            noun = "child table is" if count == 1 else "child tables are"
+            logger.info("The rule %s matches a parent table: %s %s %s too.", json.dumps(rule), count, noun, action)
+
+
+def warn_rules_without_tables(
+    rules: list[dict] | None,
+    tables: Iterable[tuple[str, str]],
+    list_name: str,
+    place: str,
+    limit: int = 5,
+    shown: int = 2,
+) -> None:
+    """Write a warning for each rule that matches no table; many rules give one summary line."""
+    table_list = list(tables)
+    unmatched = [
+        json.dumps(rule, ensure_ascii=False)
+        for rule in rules or []
+        if not any(rule_matches(rule, *table) for table in table_list)
+    ]
+    if len(unmatched) <= limit:
+        for rule in unmatched:
+            logger.warning("%s: the rule %s matches no table in %s.", list_name, rule, place)
+        return
+
+    rest = len(unmatched) - shown
+    logger.warning(
+        "%s: %s rules match no table in %s: %s, and %s more.",
+        list_name,
+        len(unmatched),
+        place,
+        ", ".join(unmatched[:shown]),
+        rest,
+    )
 
 
 def format_names_summary(names: Iterable[str], noun: str, limit: int = 2) -> str:
@@ -395,6 +541,12 @@ def format_names_summary(names: Iterable[str], noun: str, limit: int = 2) -> str
     rest = count - len(shown)
     listed = ", ".join(shown) + (f", and {rest} more" if rest else "")
     return f"{summary} ({listed})"
+
+
+def format_names_list(names: list[str], limit: int = 3) -> str:
+    """Render names for a log message as "a, b, c, and 2 more"."""
+    rest = len(names) - limit
+    return ", ".join(names[:limit]) + (f", and {rest} more" if rest > 0 else "")
 
 
 def _matches_schema(schema: str, names: list[str] | None, masks: list[str] | None) -> bool:
@@ -434,37 +586,34 @@ def safe_compile(pattern: str, flags: int = 0) -> re.Pattern:
         return re.compile(r"(?!)")  # Never matching. Instead of None
 
 
-def save_json_file(file_path: str | Path, data: dict) -> None:
-    """Write a dictionary to a JSON file with pretty formatting."""
+def save_json_file(file_path: str | Path, data: dict, compact: bool = False) -> None:
+    """Write a dictionary to a JSON file: with pretty formatting, or in one line when compact."""
     with Path(file_path).open("w", encoding="utf-8") as out_file:
-        out_file.write(json.dumps(data, indent=4, ensure_ascii=False))
+        if compact:
+            out_file.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        else:
+            out_file.write(json.dumps(data, indent=4, ensure_ascii=False))
 
 
-def read_dict_data(data: str, dict_name: str | Path) -> dict[str, Any] | None:
-    """Parse a string as a Python literal and validate it is a dictionary."""
-    try:
-        dict_data = ast.literal_eval(data)
-    except Exception as ex:
-        raise PgAnonError(ErrorCode.INVALID_DICT_FILE, f"Can't read data from file: {dict_name}") from ex
-
-    if not dict_data:
-        return None
-
-    if not isinstance(dict_data, dict):
-        raise PgAnonError(ErrorCode.INVALID_DICT_FILE, f"Received non-dictionary structure from file: {dict_name}")
-
-    return dict_data
-
-
-def read_dict_data_from_file(dictionary_file_path: Path) -> dict[str, Any] | None:
-    """Read and parse dictionary data from a file."""
-    with dictionary_file_path.open() as dictionary_file:
-        data = dictionary_file.read().strip()
-
-    if not data:
-        return None
-
-    return read_dict_data(data, dictionary_file_path)
+def save_input_dicts(options: RunOptions) -> None:
+    """Copy the input dictionary files to the run folder; a file that cannot be read is skipped."""
+    input_dict_files = [
+        *(options.meta_dict_files or []),
+        *(options.prepared_sens_dict_files or []),
+        *(options.prepared_no_sens_dict_files or []),
+        *(options.partial_tables_dict_files or []),
+        *(options.partial_tables_exclude_dict_files or []),
+    ]
+    input_dicts_dir = Path(options.run_dir) / "input"
+    input_dicts_dir.mkdir(parents=True, exist_ok=True)
+    for dict_file in input_dict_files:
+        path = Path(dict_file)
+        # the reading of dictionaries reports such a file as a dictionary error
+        try:
+            if path.is_file():
+                shutil.copy2(path, input_dicts_dir / path.name)
+        except OSError:
+            pass
 
 
 def save_dicts_info_file(options: RunOptions) -> None:
@@ -472,11 +621,11 @@ def save_dicts_info_file(options: RunOptions) -> None:
 
     def serialize_dict(file_path: str) -> dict[str, Any] | None:
         path = Path(file_path)
-        if not path.exists():
+        # the dictionary error is already in the log: a file that cannot be read is saved as missing
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
             return None
-
-        with path.open() as file:
-            content = file.read().strip()
 
         return {"name": path.name, "content": content}
 
