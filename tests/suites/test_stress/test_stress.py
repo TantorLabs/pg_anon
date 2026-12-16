@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import warnings
-
 import pytest
 
 from tests.infrastructure.assertions import list_tables
@@ -55,14 +53,11 @@ async def scan_elapsed(source_db, db_params) -> dict[str, float]:
 
 
 async def test_stress_partial_is_faster_than_full(scan_elapsed):
-    # the time depends on the machine, so a slow partial scan is reported, not failed
     ratio = scan_elapsed["full"] / max(scan_elapsed["partial"], 0.001)
-    if ratio < 2:
-        warnings.warn(
-            f"partial scan is less than 2x faster than full: ratio={ratio:.2f} "
-            f"(full={scan_elapsed['full']:.2f}s, partial={scan_elapsed['partial']:.2f}s)",
-            stacklevel=1,
-        )
+    assert ratio >= 2, (
+        f"partial scan is less than 2x faster than full: ratio={ratio:.2f} "
+        f"(full={scan_elapsed['full']:.2f}s, partial={scan_elapsed['partial']:.2f}s)"
+    )
 
 
 async def test_stress_dump_restore_roundtrip(source_db, target_db, db_params, pg_anon_runner, db_manager):

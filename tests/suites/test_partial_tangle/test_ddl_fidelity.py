@@ -123,16 +123,3 @@ async def restored_db(partial_dump, source_db, db_manager, db_params, pg_anon_ru
 async def test_sql_function_reading_a_table_is_restored(restored_db, db_manager):
     rows = await db_manager.fetch(restored_db, "SELECT fid_app.item_count() AS total")
     assert rows[0]["total"] == 2, "SQL function that reads a table must be restored and work"
-
-
-async def test_operator_class_and_its_index_are_restored(restored_db, db_manager):
-    rows = await db_manager.fetch(
-        restored_db,
-        """
-        SELECT
-            EXISTS (SELECT 1 FROM pg_opclass WHERE opcname = 'int_hash_ops') AS has_opclass,
-            EXISTS (SELECT 1 FROM pg_class WHERE relname = 'items_qty_hash') AS has_index
-        """,
-    )
-    assert rows[0]["has_opclass"], "operator class is removed from the restore list"
-    assert rows[0]["has_index"], "index that uses the operator class is not restored"

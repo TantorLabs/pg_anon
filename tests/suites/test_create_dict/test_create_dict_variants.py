@@ -310,7 +310,7 @@ async def test_variant_partial_scan_turns_off_synchronized_seqscans(source_db, d
 
 async def test_variant_partial_scan_data_sql_condition_turns_off_parallel_plan(source_db, db_params):
     sens_out = output_dict("variant_parallel_off_condition.json")
-    res = await PgAnonApp(
+    app = PgAnonApp(
         _options(
             db_params,
             source_db,
@@ -318,14 +318,16 @@ async def test_variant_partial_scan_data_sql_condition_turns_off_parallel_plan(s
             sens_out=sens_out,
             scan_mode="partial",
         )
-    ).run()
+    )
+    app.context.server_settings["max_parallel_workers_per_gather"] = "2"
+    res = await app.run()
     assert res.result_code == ResultCode.DONE
 
     idx = _rules_index(_load(sens_out))
     assert "phone" in idx.get(("hr", "employee"), {}), (
         "table with data_sql_condition must scan without parallel workers"
     )
-    assert ("billing", "customer") not in idx, "table without data_sql_condition must keep the default parallel setting"
+    assert ("billing", "customer") not in idx, "table without data_sql_condition must keep the startup parallel setting"
 
 
 async def test_variant_partial_scan_output_is_sorted_and_same_for_any_connections(source_db, db_manager, db_params):

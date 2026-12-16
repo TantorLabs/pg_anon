@@ -426,7 +426,7 @@ def restore_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--drop-db",
         action="store_true",
-        help="""Drop target database before restore. Mutually exclusive with "--clean-db".""",
+        help="""Drop the target database before restore. Not available in sync-data-restore. Mutually exclusive with "--clean-db".""",
     )
     p.add_argument(
         "--save-dicts",

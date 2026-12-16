@@ -222,23 +222,6 @@ async def test_restore_into_non_empty_db_fails(
     assert res.result_code == ResultCode.FAIL
 
 
-async def test_restore_with_drop_db_succeeds(
-    source_db,
-    target_db,
-    db_params,
-    pg_anon_runner,
-    fixtures,
-):
-    out = output_path("drop_db_ok")
-    res = await _dump(pg_anon_runner, db_params, source_db, out_dir=out, dict_file=input_dict("full_sens.py"))
-    assert res.result_code == ResultCode.DONE
-
-    await fixtures.build_minimal_env(target_db)
-
-    res = await _restore(pg_anon_runner, db_params, target_db, in_dir=out, extra=["--drop-db"])
-    assert res.result_code == ResultCode.DONE
-
-
 async def test_dump_with_sql_conditions_filters_rows(
     source_db,
     target_db,

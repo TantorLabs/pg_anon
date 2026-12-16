@@ -215,6 +215,12 @@ def test_rules_without_table_and_star_masks_are_accepted(run_check, write_dict, 
             id="include_rules_mask",
         ),
         pytest.param('{"field": {"rules": ["(abc"]}}', ["field", "rules", 0], "(abc", id="field_rules"),
+        pytest.param(
+            '{"field": {"rules": ["a{9999999999999999999}"]}}',
+            ["field", "rules", 0],
+            "a{9999999999999999999}",
+            id="repeat_overflow",
+        ),
         pytest.param('{"data_regex": {"rules": ["[x"]}}', ["data_regex", "rules", 0], "[x", id="data_regex_rules"),
         pytest.param(
             '{"dictionary_exclude": [{"schema": "s", "table_mask": "t_["}]}',

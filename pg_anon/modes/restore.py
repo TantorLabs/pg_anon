@@ -119,6 +119,9 @@ class RestoreMode:
         return self.metadata.pg_anon_version is None
 
     def __init__(self, context: Context) -> None:
+        if context.options.mode == AnonMode.SYNC_DATA_RESTORE and context.options.drop_db:
+            raise PgAnonError(ErrorCode.INVALID_CONFIG, "sync-data-restore needs existing tables. Remove --drop-db.")
+
         self.context = context
         self.input_dir = Path.cwd() / self.context.options.input_dir
 

@@ -79,7 +79,8 @@ async def test_restore_stops_when_a_file_needs_a_newer_pg_anon(
     (dump_dir / file_name).write_text(json.dumps(description), encoding="utf-8")
     await db_manager.execute(target_db, MARKER_DDL)
 
-    res = await restore(pg_anon_runner, db_params, target_db, dump_dir, mode=mode, extra=["--drop-db"])
+    extra = [] if mode == "sync-data-restore" else ["--drop-db"]
+    res = await restore(pg_anon_runner, db_params, target_db, dump_dir, mode=mode, extra=extra)
 
     assert res.result_code == ResultCode.FAIL
     assert res.exception.code == ErrorCode.DUMP_VERSION_NOT_SUPPORTED
@@ -187,7 +188,8 @@ async def test_restore_stops_without_data_files(struct_dump, target_db, db_param
     """A structure dump has no metadata.json; a restore of it must not end as DONE with empty tables."""
     await db_manager.execute(target_db, MARKER_DDL)
 
-    res = await restore(pg_anon_runner, db_params, target_db, struct_dump, mode=mode, extra=["--drop-db"])
+    extra = [] if mode == "sync-data-restore" else ["--drop-db"]
+    res = await restore(pg_anon_runner, db_params, target_db, struct_dump, mode=mode, extra=extra)
 
     assert res.result_code == ResultCode.FAIL
     assert res.exception.code == ErrorCode.DUMP_DATA_NOT_FOUND

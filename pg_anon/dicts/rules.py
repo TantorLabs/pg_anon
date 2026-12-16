@@ -23,7 +23,7 @@ def regex_error(pattern: str) -> str | None:
     """Return the error of a regular expression, or None for a valid one."""
     try:
         re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError) as exc:
         return f'Invalid regular expression "{pattern}": {exc}.'
     return None
 
